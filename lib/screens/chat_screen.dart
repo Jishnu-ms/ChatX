@@ -1,3 +1,4 @@
+import '../core/outbox.dart';
 import 'dart:async';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:material_ui/material_ui.dart';
@@ -43,6 +44,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       away = false,
       active = true;
   Data prefs = {};
+  bool gotPrefs = false, unlocked = false, unlocking = false;
   Doc? reply, cursor;
   StreamSubscription? history;
   Timer? readTimer, draftTimer;
@@ -59,7 +61,12 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     });
     subscriptions.add(
       store.pref(room.id).snapshots().listen((s) {
-        if (mounted) setState(() => prefs = s.data() ?? {});
+        if (mounted) {
+          setState(() {
+            prefs = s.data() ?? {};
+            gotPrefs = true;
+          });
+        }
       }, onError: onError),
     );
     subscriptions.add(
@@ -118,6 +125,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     active = state == AppLifecycleState.resumed;
+    if (!unlocking &&
+        state == AppLifecycleState.paused &&
+        prefs['lock'] == true) {
+      setState(() => unlocked = false);
+    }
     if (active) {
       scheduleRead();
     } else {
@@ -162,6 +174,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     readTimer = Timer(const Duration(milliseconds: 450), () {
       if (!mounted ||
           !active ||
+          !gotPrefs ||
+          (prefs["lock"] == true && !unlocked) ||
           away ||
           searching ||
           ModalRoute.of(context)?.isCurrent != true ||
@@ -170,9 +184,16 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       }
       final seq = room.seq;
       acknowledged = seq;
-      store.chat(room.id).update({'read.${store.uid}': seq}).catchError((_) {
-        acknowledged = -1;
-      });
+      store
+          .chat(room.id)
+          .update({
+            'read.${store.uid}': seq,
+            'own.${store.uid}': 0,
+            'seenAt.${store.uid}': room.data['lastTimestamp'],
+          })
+          .catchError((_) {
+            acknowledged = -1;
+          });
     });
   }
 
@@ -231,6 +252,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     if (uploading) return;
     setState(() => uploading = true);
     await guard(context, () async {
+      if (room.data['lastTimestamp'] == null &&
+          !(await store.chat(room.id).get()).exists) {
+        throw const Notice('Send a text first to start this conversation.');
+      }
+      if (!mounted) return;
       final files = await pickMedia(context);
       if (!mounted || files.isEmpty) return;
       final caption = input.text.trim();
@@ -293,10 +319,16 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 if (!gone) ...[
                   ('Reply', Icons.reply_rounded),
                   ('Copy', Icons.copy_rounded),
+                  ('Remind me', Icons.alarm_add_outlined),
+                  (
+                    prefs['pinMessage'] == d.id ? 'Unpin for me' : 'Pin for me',
+                    Icons.push_pin_outlined,
+                  ),
                   ('Forward text', Icons.forward_outlined),
                   (starred(d) ? 'Unstar' : 'Star', Icons.star_outline),
                   if (link != null) ('Open link', Icons.open_in_new),
-                  if (mine) ('Edit', Icons.edit_outlined),
+                  if (mine && data['kind'] != 'poll')
+                    ('Edit', Icons.edit_outlined),
                   if (mine)
                     ('Delete for everyone', Icons.delete_forever_outlined),
                 ],
@@ -317,6 +349,23 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       switch (action) {
         case 'Reply':
           respond(d);
+        case 'Remind me':
+          final when = await pickTime(context);
+          if (when == null) return;
+          await Outbox(store).add(room, when, reminder: d.id);
+          if (mounted) {
+            toast(
+              context,
+              'Reminder saved. Keep ChatX open to receive it on time.',
+            );
+          }
+        case 'Pin for me':
+        case 'Unpin for me':
+          await store.preference(room.id, {
+            'pinMessage': prefs['pinMessage'] == d.id
+                ? FieldValue.delete()
+                : d.id,
+          });
         case 'Copy':
           await Clipboard.setData(ClipboardData(text: data['text']));
         case 'Open link':
@@ -374,10 +423,53 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     });
   }
 
+  Future<void> vote(Doc d) async {
+    final votes = d.data()?['votes'] as Map? ?? {};
+    final value = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              title: Text(d['text']),
+              subtitle: const Text('Votes are visible to members.'),
+            ),
+            for (final option in ['Yes', 'No'])
+              ListTile(
+                leading: Icon(
+                  votes[store.uid] == option
+                      ? Icons.check_circle
+                      : Icons.circle_outlined,
+                ),
+                title: Text(option),
+                trailing: Text(
+                  votes.values.where((v) => v == option).length.toString(),
+                ),
+                onTap: () => Navigator.pop(ctx, option),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (value != null && mounted) {
+      await guard(
+        context,
+        () => d.reference.update({'votes.${store.uid}': value}),
+      );
+    }
+  }
+
   Future<void> settings(String action) async {
     final ref = store.chat(room.id);
     await guard(context, () async {
       switch (action) {
+        case 'search':
+          setState(() {
+            searching = true;
+            query = '';
+          });
         case 'block':
           if (await confirm(
             context,
@@ -400,6 +492,44 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               'target': room.peer(store.uid),
               'reason': reason,
               'created': FieldValue.serverTimestamp(),
+            });
+          }
+        case 'lock':
+          if (await verifyDevice()) {
+            if (!mounted) return;
+            setState(() => unlocked = true);
+            await store.preference(room.id, {'lock': prefs['lock'] != true});
+          } else if (mounted) {
+            toast(context, 'Device authentication unavailable or cancelled.');
+          }
+        case 'schedule':
+          final text = input.text.trim();
+          if (text.isEmpty) throw const Notice('Type a message first.');
+          if (!await confirm(
+            context,
+            'Schedule this text?',
+            'Only the text will be sent. This device must have ChatX open and online. If closed, it sends on your next visit.',
+          )) {
+            return;
+          }
+          if (!mounted) return;
+          final when = await pickTime(context);
+          if (when == null) return;
+          await Outbox(store).add(room, when, text: text);
+          if (mounted) {
+            if (input.text.trim() == text) input.clear();
+            saveDraft();
+            toast(context, 'Saved to Scheduled & reminders.');
+          }
+        case 'poll':
+          final question = await prompt(
+            context,
+            'Ask a yes or no question',
+            limit: 200,
+          );
+          if (question != null && mounted) {
+            await deliver(store.message(room.id), question, null, {
+              'kind': 'poll',
             });
           }
         case 'font':
@@ -489,6 +619,30 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
+    if (!gotPrefs && error == null) {
+      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    }
+    if (prefs['lock'] == true && !unlocked) {
+      return Scaffold(
+        appBar: AppBar(leading: BackButton(onPressed: close)),
+        body: Center(
+          child: FilledButton.icon(
+            icon: const Icon(Icons.lock_open),
+            label: const Text('Unlock conversation'),
+            onPressed: () async {
+              if (unlocking) return;
+              unlocking = true;
+              final ok = await verifyDevice();
+              unlocking = false;
+              if (mounted && ok) {
+                setState(() => unlocked = true);
+                scheduleRead();
+              }
+            },
+          ),
+        ),
+      );
+    }
     final theme = Theme.of(context);
     final owner = room.data['owner'] == store.uid;
     final allowed = room.data['announce'] != true || owner;
@@ -567,21 +721,28 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               onPressed: () => dial(context, store, room.peer(store.uid), true),
             ),
           ],
-          IconButton(
-            tooltip: 'Search',
-            icon: Icon(searching ? Icons.close : Icons.search),
-            onPressed: () => setState(() {
-              searching = !searching;
-              query = '';
-            }),
-          ),
+          if (searching || room.group || room.notes)
+            IconButton(
+              tooltip: 'Search',
+              icon: Icon(searching ? Icons.close : Icons.search),
+              onPressed: () => setState(() {
+                searching = !searching;
+                query = '';
+              }),
+            ),
           PopupMenuButton<String>(
             onSelected: settings,
             itemBuilder: (_) => [
               for (final e in {
+                if (allowed) 'schedule': 'Schedule typed text',
+                if (allowed && !room.notes) 'poll': 'New yes / no poll',
+                'lock': prefs['lock'] == true
+                    ? 'Remove chat lock'
+                    : 'Lock chat',
                 'font': 'Toggle large text',
                 'accent': 'Next bubble color',
                 if (!room.notes && !room.group) ...{
+                  if (!searching) 'search': 'Search messages',
                   'block': 'Block',
                   'report': 'Report',
                 },
@@ -605,6 +766,31 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         top: false,
         child: Column(
           children: [
+            if (prefs['pinMessage'] != null &&
+                !searching &&
+                items.any(
+                  (d) =>
+                      d.id == prefs['pinMessage'] &&
+                      d.data()?['isDeleted'] != true,
+                ))
+              ListTile(
+                leading: const Icon(Icons.push_pin_outlined),
+                title: Text(
+                  messages[prefs['pinMessage']]!['text'],
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                trailing: IconButton(
+                  tooltip: 'Unpin',
+                  icon: const Icon(Icons.close),
+                  onPressed: () => guard(
+                    context,
+                    () => store.preference(room.id, {
+                      'pinMessage': FieldValue.delete(),
+                    }),
+                  ),
+                ),
+              ),
             if (searching) ...[
               TextField(
                 autofocus: true,
@@ -686,9 +872,13 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                                 !room.group &&
                                 !room.notes &&
                                 (m['isSeen'] == true ||
-                                    room.seq > 0 &&
-                                        room.read(room.peer(store.uid)) >=
-                                            room.seq);
+                                    dt != null &&
+                                        (timeOf(
+                                              room.data['seenAt']?[room.peer(
+                                                store.uid,
+                                              )],
+                                            )?.isBefore(dt) ==
+                                            false));
                             return Column(
                               key: keys.putIfAbsent(d.id, GlobalKey.new),
                               children: [
@@ -711,7 +901,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                                   },
                                   onLongPress: () => options(d),
                                   onTap: () {
-                                    if (m['object'] != null) {
+                                    if (m['kind'] == 'poll') {
+                                      vote(d);
+                                    } else if (m['object'] != null) {
                                       Navigator.push(
                                         context,
                                         MaterialPageRoute(
@@ -940,6 +1132,15 @@ class Bubble extends StatelessWidget {
                       style: TextStyle(color: ink, fontSize: 13),
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                if (data['kind'] == 'poll')
+                  Text(
+                    'POLL  ·  Tap to vote',
+                    style: TextStyle(
+                      color: ink,
+                      fontWeight: FontWeight.w700,
+                      fontSize: 12,
                     ),
                   ),
                 if (data['object'] != null)

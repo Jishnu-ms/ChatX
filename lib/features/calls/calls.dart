@@ -18,6 +18,7 @@ bool incoming(Doc d, String uid) =>
           d['created'],
         )?.isAfter(DateTime.now().subtract(const Duration(seconds: 55))) ==
         true;
+bool callInProgress = false;
 Future<void> openCall(BuildContext context, Store store, Doc d) =>
     Navigator.push(
       context,
@@ -156,6 +157,7 @@ class _CallPageState extends State<CallPage> {
   @override
   void initState() {
     super.initState();
+    callInProgress = true;
     if (caller) {
       connect();
     } else {
@@ -187,6 +189,10 @@ class _CallPageState extends State<CallPage> {
           s['state'] == 'declined' ? 'Call declined' : 'Call ended',
           write: false,
         );
+        return;
+      }
+      if (!caller && waiting && s['state'] == 'active') {
+        finish('Answered on another device', write: false);
         return;
       }
       if (caller && s['state'] == 'active' && !answered) {
@@ -357,6 +363,7 @@ class _CallPageState extends State<CallPage> {
 
   @override
   void dispose() {
+    callInProgress = false;
     if (!closed) {
       endSignal();
       closed = true;
