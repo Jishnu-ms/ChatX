@@ -1,154 +1,185 @@
-import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:firebase_auth/firebase_auth.dart';
-import 'chat_screen.dart';
+import 'package:material_ui/material_ui.dart';
+import '../core/store.dart';
+import '../core/ui.dart';
 
 class UserListScreen extends StatefulWidget {
+  const UserListScreen(this.store, {super.key, this.pick = false});
+  final Store store;
+  final bool pick;
   @override
   State<UserListScreen> createState() => _UserListScreenState();
 }
 
 class _UserListScreenState extends State<UserListScreen> {
-  final currentUser = FirebaseAuth.instance.currentUser;
-  String searchQuery = ""; // Tracks what the user types
-  bool isSearching = false; // Tracks if the search bar is open
-  final TextEditingController searchController = TextEditingController();
+  final search = TextEditingController();
+  final found = <Doc>[], selected = <String, String>{};
+  bool group = false, busy = false, more = false, started = false;
+  String last = '';
+  @override
+  void dispose() {
+    search.dispose();
+    super.dispose();
+  }
+
+  Future<void> find({bool next = false}) async {
+    final q = search.text.trim().toLowerCase().replaceFirst('@', '');
+    if (q.length < 3 || busy) return;
+    setState(() {
+      busy = true;
+      if (!next || last != q) found.clear();
+      last = q;
+    });
+    await guard(context, () async {
+      Query<Data> query = widget.store.db
+          .collection('profiles')
+          .orderBy('handle')
+          .startAt([q])
+          .endAt(['$q\uf8ff'])
+          .limit(15);
+      if (found.isNotEmpty) query = query.startAfterDocument(found.last);
+      final result = await query.get();
+      if (!mounted) return;
+      setState(() {
+        found.addAll(result.docs);
+        more = result.size == 15;
+        started = true;
+      });
+    });
+    if (mounted) setState(() => busy = false);
+  }
+
+  Future<void> create() async {
+    final title = await prompt(context, 'Group name');
+    if (title == null || !mounted) return;
+    setState(() => busy = true);
+    await guard(context, () async {
+      final room = await widget.store.createGroup(
+        title,
+        selected.keys.toList(),
+      );
+      if (mounted) Navigator.pop(context, room);
+    });
+    if (mounted) setState(() => busy = false);
+  }
 
   @override
   Widget build(BuildContext context) {
+    final store = widget.store,
+        people = found.where((d) => d.id != store.uid).toList();
     return Scaffold(
-      backgroundColor: const Color(0xFFF8F9FD),
       appBar: AppBar(
-        elevation: 0,
-        backgroundColor: Colors.white,
-        foregroundColor: Colors.black,
-        // Dynamic Title: Switches between "Select User" and the Search TextField
-        title: !isSearching
-            ? const Text("Select User", style: TextStyle(fontWeight: FontWeight.bold))
-            : TextField(
-                controller: searchController,
-                autofocus: true,
-                decoration: const InputDecoration(
-                  hintText: "Search by username...",
-                  border: InputBorder.none,
-                ),
-                style: const TextStyle(fontSize: 16),
-                onChanged: (value) {
-                  setState(() {
-                    searchQuery = value.toLowerCase();
-                  });
-                },
-              ),
-        actions: [
-          IconButton(
-            icon: Icon(isSearching ? Icons.close : Icons.search),
-            onPressed: () {
-              setState(() {
-                isSearching = !isSearching;
-                if (!isSearching) {
-                  searchQuery = "";
-                  searchController.clear();
-                }
-              });
-            },
-          ),
-        ],
+        title: Text(
+          widget.pick
+              ? 'Select member'
+              : group
+              ? 'New group'
+              : 'New chat',
+        ),
       ),
-      body: StreamBuilder(
-        // LOGIC: If searchQuery is empty, show all. If not, filter by username.
-        stream: searchQuery.isEmpty
-            ? FirebaseFirestore.instance.collection('users').snapshots()
-            : FirebaseFirestore.instance
-                .collection('users')
-                .where('username', isGreaterThanOrEqualTo: searchQuery)
-                .where('username', isLessThanOrEqualTo: searchQuery + '\uf8ff')
-                .snapshots(),
-        builder: (context, snapshot) {
-          if (!snapshot.hasData) {
-            return const Center(child: CircularProgressIndicator());
-          }
-
-          final users = snapshot.data!.docs;
-
-          if (users.isEmpty) {
-            return const Center(child: Text("No users found"));
-          }
-
-          return ListView.builder(
-            padding: const EdgeInsets.all(16),
-            itemCount: users.length,
-            itemBuilder: (context, index) {
-              final user = users[index];
-
-              // KEEP ORIGINAL LOGIC: Don't show current user in the list
-              if (user.id == currentUser!.uid) return const SizedBox();
-
-              return Padding(
-                padding: const EdgeInsets.only(bottom: 12.0),
-                child: InkWell(
-                  onTap: () {
-                    Navigator.push(
-                      context,
-                      MaterialPageRoute(
-                        builder: (_) => ChatScreen(
-                          receiverId: user.id,
-                          receiverEmail: user['email'],
-                        ),
-                      ),
-                    );
-                  },
-                  borderRadius: BorderRadius.circular(16),
-                  child: Container(
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: Colors.white,
-                      borderRadius: BorderRadius.circular(16),
-                      boxShadow: [
-                        BoxShadow(
-                          color: Colors.black.withOpacity(0.03),
-                          blurRadius: 10,
-                          offset: const Offset(0, 4),
-                        ),
-                      ],
-                    ),
-                    child: Row(
-                      children: [
-                        CircleAvatar(
-                          radius: 25,
-                          backgroundColor: Colors.indigoAccent.withOpacity(0.1),
-                          child: Text(
-                            user['username'][0].toUpperCase(),
-                            style: const TextStyle(
-                                color: Colors.indigoAccent,
-                                fontWeight: FontWeight.bold),
-                          ),
-                        ),
-                        const SizedBox(width: 15),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                user['username'],
-                                style: const TextStyle(
-                                    fontWeight: FontWeight.bold, fontSize: 16),
-                              ),
-                              Text(
-                                user['email'],
-                                style: TextStyle(color: Colors.grey.shade500, fontSize: 13),
-                              ),
-                            ],
-                          ),
-                        ),
-                        const Icon(Icons.arrow_forward_ios, size: 14, color: Colors.black12),
-                      ],
-                    ),
+      floatingActionButton: group && selected.isNotEmpty
+          ? FloatingActionButton.extended(
+              onPressed: busy ? null : create,
+              label: Text('Create · ${selected.length + 1}'),
+              icon: const Icon(Icons.arrow_forward),
+            )
+          : null,
+      body: ListView(
+        padding: const EdgeInsets.fromLTRB(18, 12, 18, 110),
+        children: [
+          TextField(
+            controller: search,
+            autofocus: true,
+            textInputAction: TextInputAction.search,
+            onSubmitted: (_) => find(),
+            decoration: InputDecoration(
+              prefixIcon: const Icon(Icons.alternate_email),
+              hintText: 'Search username',
+              suffixIcon: IconButton(
+                tooltip: 'Search',
+                onPressed: () => find(),
+                icon: const Icon(Icons.search),
+              ),
+            ),
+          ),
+          if (!widget.pick) ...[
+            ListTile(
+              leading: const Avatar('Group', icon: Icons.group_add_outlined),
+              title: Text(group ? 'Return to individual chats' : 'New group'),
+              onTap: () => setState(() {
+                group = !group;
+                selected.clear();
+              }),
+            ),
+            if (!group)
+              ListTile(
+                leading: const Avatar('Notes', icon: Icons.bookmark_outline),
+                title: const Text('Private notes'),
+                subtitle: const Text('Keep ideas and files for yourself'),
+                onTap: () =>
+                    Navigator.pop(context, Room.direct(store.uid, store.uid)),
+              ),
+          ],
+          if (group)
+            Wrap(
+              spacing: 6,
+              children: [
+                for (final item in selected.entries)
+                  InputChip(
+                    label: Text(item.value),
+                    onDeleted: () => setState(() => selected.remove(item.key)),
                   ),
-                ),
-              );
-            },
-          );
-        },
+              ],
+            ),
+          const Divider(height: 32),
+          if (busy) const LinearProgressIndicator(),
+          if (people.isEmpty && !busy)
+            Empty(
+              Icons.person_search_outlined,
+              started ? 'No matches' : 'Find someone',
+              'Enter at least three characters of their ChatX username and tap search.',
+            ),
+          for (final doc in people)
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: Avatar(doc['name']),
+              title: Text(doc['name']),
+              subtitle: Text(
+                '@${doc["handle"]}  ·  ${doc["bio"]}',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+              trailing: group
+                  ? Icon(
+                      selected.containsKey(doc.id)
+                          ? Icons.check_circle
+                          : Icons.circle_outlined,
+                    )
+                  : const Icon(Icons.chevron_right),
+              onTap: () {
+                if (group) {
+                  setState(() {
+                    if (selected.containsKey(doc.id)) {
+                      selected.remove(doc.id);
+                    } else if (selected.length < 15) {
+                      selected[doc.id] = doc['name'];
+                    }
+                  });
+                  return;
+                }
+                store.names[doc.id] = Future.value(doc['name']);
+                Navigator.pop(
+                  context,
+                  widget.pick ? doc.id : Room.direct(store.uid, doc.id),
+                );
+              },
+            ),
+          if (more)
+            TextButton(
+              onPressed: () => find(next: true),
+              child: const Text('Load more'),
+            ),
+        ],
       ),
     );
   }

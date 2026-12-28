@@ -1,1 +1,40 @@
-{"flutter":{"platforms":{"android":{"default":{"projectId":"chatapp-54f8b","appId":"1:98216066953:android:47df8c221492454dee6b58","fileOutput":"android/app/google-services.json"}},"dart":{"lib/firebase_options.dart":{"projectId":"chatapp-54f8b","configurations":{"android":"1:98216066953:android:47df8c221492454dee6b58","web":"1:98216066953:web:c3436adc30e629dbee6b58"}}}}}}
+{
+  "flutter": {
+    "platforms": {
+      "android": {
+        "default": {
+          "projectId": "chatapp-54f8b",
+          "appId": "1:98216066953:android:47df8c221492454dee6b58",
+          "fileOutput": "android/app/google-services.json"
+        }
+      },
+      "dart": {
+        "lib/firebase_options.dart": {
+          "projectId": "chatapp-54f8b",
+          "configurations": {
+            "android": "1:98216066953:android:47df8c221492454dee6b58",
+            "web": "1:98216066953:web:c3436adc30e629dbee6b58"
+          }
+        }
+      }
+    }
+  },
+  "firestore": {
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json"
+  },
+  "storage": {
+    "rules": "storage.rules"
+  },
+  "emulators": {
+    "firestore": {
+      "port": 8080
+    },
+    "auth": {
+      "port": 9099
+    },
+    "ui": {
+      "enabled": false
+    }
+  }
+}

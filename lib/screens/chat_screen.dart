@@ -1,324 +1,999 @@
-import 'package:flutter/material.dart';
+import 'dart:async';
 import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:firebase_auth/firebase_auth.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:intl/intl.dart';
-import 'package:swipe_to/swipe_to.dart';
+import 'package:url_launcher/url_launcher.dart';
+import '../core/store.dart';
+import '../core/ui.dart';
+import '../features/media/media.dart';
+import '../features/notifications/bridge.dart';
+import '../features/calls/calls.dart';
+import 'user_list_screen.dart';
 
 class ChatScreen extends StatefulWidget {
-  final String receiverId;
-  final String receiverEmail;
-
-  ChatScreen({required this.receiverId, required this.receiverEmail});
-
+  const ChatScreen(this.store, this.room, this.title, {super.key, this.close});
+  final Store store;
+  final Room room;
+  final String title;
+  final VoidCallback? close;
   @override
   State<ChatScreen> createState() => _ChatScreenState();
 }
 
-class _ChatScreenState extends State<ChatScreen> {
-  final _firestore = FirebaseFirestore.instance;
-  final _auth = FirebaseAuth.instance;
-  final messageController = TextEditingController();
-  final FocusNode messageFocusNode = FocusNode();
-  
-  Map<String, dynamic>? replyMessage;
-
-  String getChatId(String user1, String user2) {
-    return user1.compareTo(user2) < 0 ? "${user1}_$user2" : "${user2}_$user1";
+class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
+  Store get store => widget.store;
+  late Room room = widget.room;
+  final input = TextEditingController(),
+      scroll = ScrollController(),
+      focus = FocusNode();
+  final subscriptions = <StreamSubscription>[];
+  final messages = <String, Doc>{};
+  final keys = <String, GlobalKey>{};
+  static const vault = FlutterSecureStorage();
+  String get draft => 'draft.${store.uid}.${room.id}';
+  String query = '', category = 'All';
+  String? error;
+  bool searching = false,
+      loading = true,
+      older = false,
+      more = false,
+      uploading = false,
+      away = false,
+      active = true;
+  Data prefs = {};
+  Doc? reply, cursor;
+  StreamSubscription? history;
+  Timer? readTimer, draftTimer;
+  int acknowledged = -1;
+  final failed = <({Ref ref, String text, Doc? quote, Data? media})>[];
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    scroll.addListener(() {
+      final far = scroll.offset > 120;
+      if (far != away) setState(() => away = far);
+      if (!far) scheduleRead();
+    });
+    subscriptions.add(
+      store.pref(room.id).snapshots().listen((s) {
+        if (mounted) setState(() => prefs = s.data() ?? {});
+      }, onError: onError),
+    );
+    subscriptions.add(
+      store.chat(room.id).snapshots(includeMetadataChanges: true).listen((s) {
+        if (!mounted) return;
+        if (!s.exists) {
+          setState(() => loading = false);
+          return;
+        }
+        setState(() => room = Room(s.id, s.data()!));
+        history ??= store
+            .history(room.id)
+            .limit(40)
+            .snapshots(includeMetadataChanges: true)
+            .listen(receive, onError: onError);
+        scheduleRead();
+      }, onError: onError),
+    );
+    restore();
   }
 
-void sendMessage() {
-    if (messageController.text.trim().isEmpty) return;
+  Future<void> restore() async {
+    try {
+      final saved = await vault.read(key: draft);
+      if (saved != null && mounted && input.text.isEmpty) input.text = saved;
+    } catch (_) {}
+  }
 
-    final currentUser = _auth.currentUser!;
-    final chatId = getChatId(currentUser.uid, widget.receiverId);
+  void saveDraft() {
+    final value = input.text;
+    final key = draft;
+    unawaited(
+      (value.isEmpty
+              ? vault.delete(key: key)
+              : vault.write(key: key, value: value))
+          .catchError((_) {}),
+    );
+  }
 
-    // 1. CAPTURE all data into local variables FIRST
-    final textToSend = messageController.text.trim();
-    final String? capturedReplyText = replyMessage != null ? replyMessage!['text'] : null;
-
-    // 2. Clear UI immediately for that "snappy" feel
-    messageController.clear();
-    
-    if (replyMessage != null) {
-      setState(() {
-        replyMessage = null; // This clears the preview bar
-      });
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    readTimer?.cancel();
+    draftTimer?.cancel();
+    saveDraft();
+    for (final sub in subscriptions) {
+      sub.cancel();
     }
-
-    // 3. Use the CAPTURED variable for the database
-    final messageData = {
-      'text': textToSend,
-      'sender': currentUser.uid,
-      'receiver': widget.receiverId,
-      'timestamp': FieldValue.serverTimestamp(),
-      'isSeen': false,
-      'isDeleted': false,
-      'replyTo': capturedReplyText, // Use the local variable here
-    };
-
-    _firestore
-        .collection('chats')
-        .doc(chatId)
-        .collection('messages')
-        .add(messageData);
-
-    _firestore.collection('chats').doc(chatId).set({
-      'users': [currentUser.uid, widget.receiverId],
-      'lastMessage': textToSend,
-      'lastTimestamp': FieldValue.serverTimestamp(),
-    }, SetOptions(merge: true));
+    history?.cancel();
+    input.dispose();
+    scroll.dispose();
+    focus.dispose();
+    super.dispose();
   }
-  
 
-  void deleteMessage(String messageId, bool forEveryone) {
-    final chatId = getChatId(_auth.currentUser!.uid, widget.receiverId);
-    if (forEveryone) {
-      _firestore.collection('chats').doc(chatId).collection('messages').doc(messageId).update({
-        'text': '🚫 This message was deleted',
-        'isDeleted': true,
-      });
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    active = state == AppLifecycleState.resumed;
+    if (active) {
+      scheduleRead();
     } else {
-      _firestore.collection('chats').doc(chatId).collection('messages').doc(messageId).delete();
+      saveDraft();
     }
   }
 
-  void markAsSeen(String messageId) {
-    final chatId = getChatId(_auth.currentUser!.uid, widget.receiverId);
-    _firestore.collection('chats').doc(chatId).collection('messages').doc(messageId).update({'isSeen': true});
+  void onError(Object e) {
+    if (mounted) {
+      setState(() {
+        error = friendly(e);
+        messages.clear();
+      });
+    }
+  }
+
+  void receive(QuerySnapshot<Data> s, {bool page = false}) {
+    if (!mounted) return;
+    if (page || cursor == null || messages.length <= 40) {
+      cursor = s.docs.lastOrNull;
+      more = s.size == 40;
+    }
+    for (final d in s.docs) {
+      messages[d.id] = d;
+    }
+    setState(() {
+      loading = false;
+      older = false;
+    });
+    scheduleRead();
+  }
+
+  void scheduleRead() {
+    if (!mounted ||
+        room.notes ||
+        room.seq == 0 ||
+        room.seq <= acknowledged ||
+        room.read(store.uid) >= room.seq ||
+        readTimer?.isActive == true) {
+      return;
+    }
+    readTimer = Timer(const Duration(milliseconds: 450), () {
+      if (!mounted ||
+          !active ||
+          away ||
+          searching ||
+          ModalRoute.of(context)?.isCurrent != true ||
+          !messages.containsKey(room.data['lastId'])) {
+        return;
+      }
+      final seq = room.seq;
+      acknowledged = seq;
+      store.chat(room.id).update({'read.${store.uid}': seq}).catchError((_) {
+        acknowledged = -1;
+      });
+    });
+  }
+
+  Future<void> load() async {
+    if (older || cursor == null) return;
+    setState(() => older = true);
+    await guard(context, () async {
+      receive(
+        await store
+            .history(room.id)
+            .startAfterDocument(cursor!)
+            .limit(40)
+            .get(),
+        page: true,
+      );
+    });
+    if (mounted) setState(() => older = false);
+  }
+
+  void bottom() {
+    if (scroll.hasClients) {
+      scroll.animateTo(
+        0,
+        duration: const Duration(milliseconds: 260),
+        curve: Curves.easeOut,
+      );
+    }
+  }
+
+  Future<void> deliver(Ref ref, String text, Doc? quote, Data? media) async {
+    try {
+      await store.send(room, ref, text, reply: quote, media: media);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        messages.remove(ref.id);
+        failed.add((ref: ref, text: text, quote: quote, media: media));
+      });
+      toast(context, friendly(e));
+    }
+  }
+
+  void send() {
+    final text = input.text.trim();
+    if (text.isEmpty) return;
+    final quote = reply;
+    input.clear();
+    saveDraft();
+    setState(() => reply = null);
+    HapticFeedback.lightImpact();
+    bottom();
+    unawaited(deliver(store.message(room.id), text, quote, null));
+  }
+
+  Future<void> attach() async {
+    if (uploading) return;
+    setState(() => uploading = true);
+    await guard(context, () async {
+      final files = await pickMedia(context);
+      if (!mounted || files.isEmpty) return;
+      final caption = input.text.trim();
+      for (final file in files) {
+        final ref = store.message(room.id);
+        await Bridge.request(
+          'upload',
+          room: room.id,
+          id: ref.id,
+          kind: file.kind,
+          body: file.bytes,
+        );
+        if (!mounted) return;
+        unawaited(
+          deliver(ref, caption.isEmpty ? file.label : caption, reply, {
+            'kind': file.kind,
+            'size': file.bytes.length,
+            'object': '${room.id}/${store.uid}/${ref.id}',
+          }),
+        );
+      }
+      if (input.text.trim() == caption) input.clear();
+      saveDraft();
+      setState(() => reply = null);
+    });
+    if (mounted) setState(() => uploading = false);
+  }
+
+  void respond(Doc d) {
+    setState(() => reply = d);
+    focus.requestFocus();
+  }
+
+  bool starred(Doc d) => (prefs['stars'] as List? ?? []).contains(d.id);
+  Future<void> options(Doc d) async {
+    final data = d.data()!,
+        mine = data['sender'] == store.uid,
+        gone = data['isDeleted'] == true;
+    final link = RegExp(r'https://[^\s]+').firstMatch(data['text'])?.group(0);
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (ctx) => SafeArea(
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (!gone)
+                Wrap(
+                  children: [
+                    for (final e in ['❤️', '👍', '😂', '😮', '😢', '🙏'])
+                      IconButton(
+                        onPressed: () => Navigator.pop(ctx, e),
+                        icon: Text(e, style: const TextStyle(fontSize: 24)),
+                      ),
+                  ],
+                ),
+              for (final item in [
+                if (!gone) ...[
+                  ('Reply', Icons.reply_rounded),
+                  ('Copy', Icons.copy_rounded),
+                  ('Forward text', Icons.forward_outlined),
+                  (starred(d) ? 'Unstar' : 'Star', Icons.star_outline),
+                  if (link != null) ('Open link', Icons.open_in_new),
+                  if (mine) ('Edit', Icons.edit_outlined),
+                  if (mine)
+                    ('Delete for everyone', Icons.delete_forever_outlined),
+                ],
+                ('Delete for me', Icons.delete_outline),
+              ])
+                ListTile(
+                  leading: Icon(item.$2),
+                  title: Text(item.$1),
+                  onTap: () => Navigator.pop(ctx, item.$1),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (!mounted || action == null) return;
+    await guard(context, () async {
+      switch (action) {
+        case 'Reply':
+          respond(d);
+        case 'Copy':
+          await Clipboard.setData(ClipboardData(text: data['text']));
+        case 'Open link':
+          final uri = Uri.parse(link!);
+          if (uri.scheme == 'https' &&
+              uri.host.isNotEmpty &&
+              uri.userInfo.isEmpty &&
+              await confirm(
+                context,
+                'Open ${uri.host}?',
+                'This link opens outside ChatX.',
+              )) {
+            await launchUrl(uri, mode: LaunchMode.externalApplication);
+          }
+        case 'Forward text':
+          final target = await Navigator.push<Room>(
+            context,
+            MaterialPageRoute(builder: (_) => UserListScreen(store)),
+          );
+          if (target != null) {
+            await store.send(target, store.message(target.id), data['text']);
+          }
+        case 'Star':
+        case 'Unstar':
+          await store.preference(room.id, {
+            'stars': starred(d)
+                ? FieldValue.arrayRemove([d.id])
+                : FieldValue.arrayUnion([d.id]),
+          });
+        case 'Delete for me':
+          await store.hide(room.id, d.id);
+        case 'Delete for everyone':
+          if (await confirm(
+            context,
+            'Delete for everyone?',
+            'Copies and quoted replies may remain.',
+          )) {
+            await store.edit(d.reference, null);
+          }
+        case 'Edit':
+          final text = await prompt(
+            context,
+            'Edit message',
+            initial: data['text'],
+            limit: 4000,
+          );
+          if (text != null) await store.edit(d.reference, text);
+        default:
+          await d.reference.update({
+            'reactions.${store.uid}': data['reactions']?[store.uid] == action
+                ? FieldValue.delete()
+                : action,
+          });
+      }
+    });
+  }
+
+  Future<void> settings(String action) async {
+    final ref = store.chat(room.id);
+    await guard(context, () async {
+      switch (action) {
+        case 'block':
+          if (await confirm(
+            context,
+            'Block this person?',
+            'Direct messages and calls will be blocked. You can unblock in Settings.',
+          )) {
+            await store.me.collection('blocks').doc(room.peer(store.uid)).set({
+              'name': widget.title,
+            });
+          }
+        case 'report':
+          final reason = await prompt(
+            context,
+            'Reason for reporting',
+            limit: 400,
+          );
+          if (reason != null) {
+            await store.db.collection('reports').add({
+              'by': store.uid,
+              'target': room.peer(store.uid),
+              'reason': reason,
+              'created': FieldValue.serverTimestamp(),
+            });
+          }
+        case 'font':
+          await store.preference(room.id, {'large': prefs['large'] != true});
+        case 'accent':
+          await store.preference(room.id, {
+            'color': ((prefs['color'] ?? 0) + 1) % accents.length,
+          });
+        case 'rename':
+          final name = await prompt(
+            context,
+            'Group name',
+            initial: room.data['title'],
+          );
+          if (name != null) await ref.update({'title': name});
+        case 'announce':
+          await ref.update({'announce': !room.data['announce']});
+        case 'add':
+          final peer = await Navigator.push<String>(
+            context,
+            MaterialPageRoute(
+              builder: (_) => UserListScreen(store, pick: true),
+            ),
+          );
+          if (peer != null) {
+            await ref.update({
+              'users': FieldValue.arrayUnion([peer]),
+            });
+          }
+        case 'remove':
+        case 'transfer':
+          final who = await showModalBottomSheet<String>(
+            context: context,
+            builder: (ctx) => SafeArea(
+              child: ListView(
+                shrinkWrap: true,
+                children: [
+                  for (final id in room.users.where((s) => s != store.uid))
+                    ListTile(
+                      title: FutureBuilder(
+                        future: store.name(id),
+                        builder: (_, s) => Text(s.data ?? safeName(id)),
+                      ),
+                      onTap: () => Navigator.pop(ctx, id),
+                    ),
+                ],
+              ),
+            ),
+          );
+          if (who != null &&
+              mounted &&
+              await confirm(
+                context,
+                'Confirm $action?',
+                'This changes group permissions.',
+              )) {
+            await ref.update(
+              action == 'remove'
+                  ? {
+                      'users': FieldValue.arrayRemove([who]),
+                    }
+                  : {'owner': who},
+            );
+          }
+        case 'leave':
+          if (await confirm(
+            context,
+            'Leave group?',
+            'You will lose access to this group.',
+          )) {
+            await ref.update({
+              'users': FieldValue.arrayRemove([store.uid]),
+            });
+            if (mounted) close();
+          }
+      }
+    });
+  }
+
+  void close() {
+    if (widget.close != null) {
+      widget.close!();
+    } else {
+      Navigator.pop(context);
+    }
   }
 
   @override
   Widget build(BuildContext context) {
-    final currentUser = _auth.currentUser!;
-    final chatId = getChatId(currentUser.uid, widget.receiverId);
-
+    final theme = Theme.of(context);
+    final owner = room.data['owner'] == store.uid;
+    final allowed = room.data['announce'] != true || owner;
+    final accent = prefs['color'] != null
+        ? accents[prefs['color']]
+        : theme.colorScheme.brightness == Brightness.dark
+        ? accents.first
+        : theme.colorScheme.primary;
+    final title = room.data['title'] ?? widget.title;
+    final items =
+        messages.values.where((d) {
+          final m = d.data()!;
+          if (!visible(prefs, d.id, m['timestamp']) ||
+              (m['hiddenBy'] as List? ?? []).contains(store.uid)) {
+            return false;
+          }
+          if (!searching) return true;
+          if (!(m['text'] as String).toLowerCase().contains(query)) {
+            return false;
+          }
+          return switch (category) {
+            'Starred' => starred(d),
+            'Files' => m['kind'] == 'pdf',
+            'Media' => ['image', 'video', 'voice'].contains(m['kind']),
+            'Links' => m['text'].toString().contains('https://'),
+            'Mine' => m['sender'] == store.uid,
+            _ => true,
+          };
+        }).toList()..sort((a, b) {
+          final x = a.data()?['timestamp'] as Timestamp?,
+              y = b.data()?['timestamp'] as Timestamp?;
+          final cmp = x == null
+              ? (y == null ? 0 : -1)
+              : y == null
+              ? 1
+              : y.compareTo(x);
+          return cmp == 0 ? b.id.compareTo(a.id) : cmp;
+        });
     return Scaffold(
-      backgroundColor: const Color(0xFFF8F9FD),
       appBar: AppBar(
-        elevation: 0.5,
-        backgroundColor: Colors.white,
-        foregroundColor: Colors.black,
-        title: Text(widget.receiverEmail, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+        leading: BackButton(onPressed: close),
+        titleSpacing: 0,
+        title: Row(
+          children: [
+            Avatar(
+              title,
+              radius: 18,
+              icon: room.group
+                  ? Icons.group
+                  : room.notes
+                  ? Icons.bookmark
+                  : null,
+            ),
+            const SizedBox(width: 9),
+            Expanded(
+              child: Text(
+                title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.titleMedium,
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          if (!room.group && !room.notes) ...[
+            IconButton(
+              tooltip: 'Voice call',
+              icon: const Icon(Icons.call_outlined),
+              onPressed: () =>
+                  dial(context, store, room.peer(store.uid), false),
+            ),
+            IconButton(
+              tooltip: 'Video call',
+              icon: const Icon(Icons.videocam_outlined),
+              onPressed: () => dial(context, store, room.peer(store.uid), true),
+            ),
+          ],
+          IconButton(
+            tooltip: 'Search',
+            icon: Icon(searching ? Icons.close : Icons.search),
+            onPressed: () => setState(() {
+              searching = !searching;
+              query = '';
+            }),
+          ),
+          PopupMenuButton<String>(
+            onSelected: settings,
+            itemBuilder: (_) => [
+              for (final e in {
+                'font': 'Toggle large text',
+                'accent': 'Next bubble color',
+                if (!room.notes && !room.group) ...{
+                  'block': 'Block',
+                  'report': 'Report',
+                },
+                if (owner) ...{
+                  'rename': 'Rename group',
+                  'announce': room.data['announce']
+                      ? 'Allow all members'
+                      : 'Only owner can post',
+                  'add': 'Add member',
+                  'remove': 'Remove member',
+                  'transfer': 'Transfer ownership',
+                },
+                if (room.group && !owner) 'leave': 'Leave group',
+              }.entries)
+                PopupMenuItem(value: e.key, child: Text(e.value)),
+            ],
+          ),
+        ],
       ),
-      body: Column(
-        children: [
-          Expanded(
-            child: StreamBuilder<QuerySnapshot>(
-              stream: _firestore
-                  .collection('chats')
-                  .doc(chatId)
-                  .collection('messages')
-                  .orderBy('timestamp', descending: true)
-                  .snapshots(),
-              builder: (context, snapshot) {
-                // Check if we have data to avoid the "Loading Flash"
-                if (snapshot.connectionState == ConnectionState.waiting && !snapshot.hasData) {
-                  return const Center(child: CircularProgressIndicator());
-                }
-
-                if (!snapshot.hasData || snapshot.data!.docs.isEmpty) {
-                  return const Center(child: Text("Say hi! 👋", style: TextStyle(color: Colors.grey)));
-                }
-
-                final messages = snapshot.data!.docs;
-
-                return ListView.builder(
-                  key: const PageStorageKey('chat_list_key'), // Keeps scroll state stable
-                  reverse: true,
-                  physics: const BouncingScrollPhysics(),
-                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
-                  itemCount: messages.length,
-                  itemBuilder: (context, index) {
-                    final msgDoc = messages[index];
-                    final msg = msgDoc.data() as Map<String, dynamic>;
-                    final isMe = msg['sender'] == currentUser.uid;
-
-                    List hiddenBy = msg['hiddenBy'] ?? [];
-if (hiddenBy.contains(currentUser.uid)) {
-  return const SizedBox.shrink(); // Hide the message for ME only
+      body: SafeArea(
+        top: false,
+        child: Column(
+          children: [
+            if (searching) ...[
+              TextField(
+                autofocus: true,
+                onChanged: (s) => setState(() => query = s.toLowerCase()),
+                decoration: const InputDecoration(
+                  hintText: 'Search loaded messages',
+                  prefixIcon: Icon(Icons.search),
+                ),
+              ),
+              SizedBox(
+                height: 54,
+                child: ListView(
+                  scrollDirection: Axis.horizontal,
+                  children: [
+                    for (final c in [
+                      'All',
+                      'Starred',
+                      'Media',
+                      'Files',
+                      'Links',
+                      'Mine',
+                    ])
+                      Padding(
+                        padding: const EdgeInsets.only(left: 8),
+                        child: ChoiceChip(
+                          label: Text(c),
+                          selected: category == c,
+                          onSelected: (_) => setState(() => category = c),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+            Expanded(
+              child: error != null
+                  ? Empty(Icons.lock_outline, 'Chat unavailable', error!)
+                  : loading
+                  ? const Center(child: CircularProgressIndicator())
+                  : items.isEmpty && !more
+                  ? Empty(
+                      Icons.waving_hand_outlined,
+                      searching ? 'No matches' : 'Say hello',
+                      searching
+                          ? 'Try another filter.'
+                          : 'Send a message to begin.',
+                    )
+                  : Stack(
+                      children: [
+                        ListView.builder(
+                          reverse: true,
+                          controller: scroll,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 12,
+                          ),
+                          itemCount: items.length + (more ? 1 : 0),
+                          itemBuilder: (_, i) {
+                            if (i == items.length) {
+                              return TextButton(
+                                onPressed: older ? null : load,
+                                child: Text(
+                                  older ? 'Loading…' : 'Earlier messages',
+                                ),
+                              );
+                            }
+                            final d = items[i],
+                                m = d.data()!,
+                                dt = timeOf(m['timestamp']),
+                                mine = m['sender'] == store.uid;
+                            final showDate =
+                                dt != null &&
+                                (i == items.length - 1 ||
+                                    !DateUtils.isSameDay(
+                                      dt,
+                                      timeOf(items[i + 1].data()?['timestamp']),
+                                    ));
+                            final read =
+                                !room.group &&
+                                !room.notes &&
+                                (m['isSeen'] == true ||
+                                    room.seq > 0 &&
+                                        room.read(room.peer(store.uid)) >=
+                                            room.seq);
+                            return Column(
+                              key: keys.putIfAbsent(d.id, GlobalKey.new),
+                              children: [
+                                if (showDate)
+                                  Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      vertical: 12,
+                                    ),
+                                    child: Text(
+                                      DateFormat.yMMMd().format(dt),
+                                      style: theme.textTheme.labelMedium,
+                                    ),
+                                  ),
+                                GestureDetector(
+                                  onHorizontalDragEnd: (e) {
+                                    if ((e.primaryVelocity ?? 0) > 150 &&
+                                        m['isDeleted'] != true) {
+                                      respond(d);
+                                    }
+                                  },
+                                  onLongPress: () => options(d),
+                                  onTap: () {
+                                    if (m['object'] != null) {
+                                      Navigator.push(
+                                        context,
+                                        MaterialPageRoute(
+                                          builder: (_) => Viewer(d),
+                                        ),
+                                      );
+                                    } else if (m['replyId'] != null) {
+                                      final target =
+                                          keys[m['replyId']]?.currentContext;
+                                      if (target != null) {
+                                        Scrollable.ensureVisible(
+                                          target,
+                                          alignment: .5,
+                                        );
+                                      } else {
+                                        toast(
+                                          context,
+                                          'Original outside visible history.',
+                                        );
+                                      }
+                                    }
+                                  },
+                                  child: Bubble(
+                                    m,
+                                    mine: mine,
+                                    color: accent,
+                                    time: dt == null
+                                        ? 'Sending'
+                                        : DateFormat.Hm().format(dt),
+                                    pending: d.metadata.hasPendingWrites,
+                                    read: read,
+                                    star: starred(d),
+                                    large: prefs['large'] == true,
+                                    sender: room.group && !mine
+                                        ? store.name(m['sender'])
+                                        : null,
+                                  ),
+                                ),
+                              ],
+                            );
+                          },
+                        ),
+                        if (away)
+                          Positioned(
+                            right: 12,
+                            bottom: 10,
+                            child: FloatingActionButton.small(
+                              heroTag: null,
+                              tooltip: 'Latest message',
+                              onPressed: bottom,
+                              child: const Icon(Icons.keyboard_arrow_down),
+                            ),
+                          ),
+                      ],
+                    ),
+            ),
+            if (failed.isNotEmpty)
+              ListTile(
+                title: Text(
+                  'Not sent · ${failed.first.text}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                leading: IconButton(
+                  tooltip: 'Dismiss',
+                  onPressed: () => setState(() => failed.removeAt(0)),
+                  icon: const Icon(Icons.close),
+                ),
+                trailing: TextButton(
+                  onPressed: () {
+                    final f = failed.removeAt(0);
+                    setState(() {});
+                    deliver(f.ref, f.text, f.quote, f.media);
+                  },
+                  child: const Text('Retry'),
+                ),
+              ),
+            if (reply != null)
+              ListTile(
+                leading: const Icon(Icons.reply),
+                title: Text(
+                  reply!['text'],
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                trailing: IconButton(
+                  tooltip: 'Cancel reply',
+                  onPressed: () => setState(() => reply = null),
+                  icon: const Icon(Icons.close),
+                ),
+              ),
+            if (uploading) const LinearProgressIndicator(),
+            if (allowed && error == null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: input,
+                        focusNode: focus,
+                        minLines: 1,
+                        maxLines: 5,
+                        maxLength: 4000,
+                        onChanged: (_) {
+                          draftTimer?.cancel();
+                          draftTimer = Timer(
+                            const Duration(milliseconds: 700),
+                            saveDraft,
+                          );
+                        },
+                        textCapitalization: TextCapitalization.sentences,
+                        decoration: InputDecoration(
+                          counterText: '',
+                          hintText: room.notes ? 'Save a note' : 'Message',
+                          prefixIcon: Bridge.ready
+                              ? IconButton(
+                                  tooltip: 'Attach media',
+                                  onPressed: uploading ? null : attach,
+                                  icon: const Icon(Icons.add_circle_outline),
+                                )
+                              : null,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    IconButton.filled(
+                      style: IconButton.styleFrom(
+                        backgroundColor: accent,
+                        foregroundColor: Colors.white,
+                        minimumSize: const Size.square(50),
+                      ),
+                      tooltip: 'Send',
+                      onPressed: send,
+                      icon: const Icon(Icons.arrow_upward_rounded),
+                    ),
+                  ],
+                ),
+              )
+            else if (!allowed)
+              const Padding(
+                padding: EdgeInsets.all(20),
+                child: Text('Only the group owner can post.'),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
 }
 
-                    if (!isMe && msg['isSeen'] == false) {
-                      markAsSeen(msgDoc.id);
-                    }
-
-                    return SwipeTo(
-                      key: ValueKey(msgDoc.id), // Unique key prevents widget flashing
-                      onRightSwipe: (details) {
-                        setState(() => replyMessage = msg);
-                        messageFocusNode.requestFocus();
-                      },
-                      child: GestureDetector(
-                        onLongPress: () => _showMessageOptions(msgDoc.id, msg, isMe),
-                        child: _buildMessageBubble(msg, isMe),
-                      ),
-                    );
-                  },
-                );
-              },
-            ),
-          ),
-          if (replyMessage != null) _buildReplyPreview(),
-          _buildInputSection(),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildReplyPreview() {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        border: Border(top: BorderSide(color: Colors.grey.shade200)),
-      ),
-      child: IntrinsicHeight(
-        child: Row(
-          children: [
-            Container(width: 4, decoration: BoxDecoration(borderRadius: BorderRadius.circular(2),color: const Color(0xFF6366F1))),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text("Replying to", style: TextStyle(color: Color(0xFF6366F1), fontWeight: FontWeight.bold, fontSize: 12)),
-                  Text(replyMessage!['text'], style: const TextStyle(color: Colors.black54), maxLines: 1, overflow: TextOverflow.ellipsis),
-                ],
-              ),
-            ),
-            IconButton(icon: const Icon(Icons.close, size: 20), onPressed: () => setState(() => replyMessage = null)),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildMessageBubble(Map<String, dynamic> msg, bool isMe) {
-    bool isDeleted = msg['isDeleted'] ?? false;
-    Timestamp? time = msg['timestamp'] as Timestamp?;
-    String formattedTime = time != null ? DateFormat('hh:mm a').format(time.toDate()) : "";
-
+class Bubble extends StatelessWidget {
+  const Bubble(
+    this.data, {
+    super.key,
+    required this.mine,
+    required this.color,
+    required this.time,
+    this.pending = false,
+    this.read = false,
+    this.star = false,
+    this.large = false,
+    this.sender,
+  });
+  final Data data;
+  final bool mine, pending, read, star, large;
+  final Color color;
+  final String time;
+  final Future<String>? sender;
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context),
+        ink = mine ? Colors.white : Theme.of(context).colorScheme.onSurface;
+    final deleted = data['isDeleted'] == true;
     return Align(
-      alignment: isMe ? Alignment.centerRight : Alignment.centerLeft,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 4),
-        child: Column(
-          crossAxisAlignment: isMe ? CrossAxisAlignment.end : CrossAxisAlignment.start,
-          children: [
-            if (msg['replyTo'] != null && !isDeleted)
-              Container(
-                margin: const EdgeInsets.only(bottom: 2),
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-                decoration: BoxDecoration(color: Colors.grey.shade200, borderRadius: BorderRadius.circular(10)),
-                child: Text(msg['replyTo'], style: const TextStyle(fontSize: 11, color: Colors.black54)),
+      alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
+      child: FractionallySizedBox(
+        widthFactor: .84,
+        child: Align(
+          alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
+          child: Container(
+            margin: const EdgeInsets.symmetric(vertical: 3),
+            padding: const EdgeInsets.fromLTRB(14, 10, 14, 8),
+            decoration: BoxDecoration(
+              color: mine ? color : theme.colorScheme.surface,
+              borderRadius: BorderRadius.only(
+                topLeft: const Radius.circular(21),
+                topRight: const Radius.circular(21),
+                bottomLeft: Radius.circular(mine ? 21 : 5),
+                bottomRight: Radius.circular(mine ? 5 : 21),
               ),
-            Container(
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: isDeleted ? Colors.grey.shade200 : (isMe ? const Color(0xFF6366F1) : Colors.white),
-                borderRadius: BorderRadius.only(
-                  topLeft: const Radius.circular(15),
-                  topRight: const Radius.circular(15),
-                  bottomLeft: Radius.circular(isMe ? 15 : 2),
-                  bottomRight: Radius.circular(isMe ? 2 : 15),
+              boxShadow: const [
+                BoxShadow(
+                  color: Color(0x080c1333),
+                  offset: Offset(0, 2),
+                  blurRadius: 6,
                 ),
-              ),
-              child: Text(
-                msg['text'],
-                style: TextStyle(
-                  color: isMe && !isDeleted ? Colors.white : Colors.black87,
-                  fontStyle: isDeleted ? FontStyle.italic : FontStyle.normal,
-                ),
-              ),
-            ),
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(formattedTime, style: const TextStyle(fontSize: 10, color: Colors.grey)),
-                if (isMe && !isDeleted) ...[
-                  const SizedBox(width: 4),
-                  Icon(Icons.done_all, size: 14, color: msg['isSeen'] == true ? Colors.blue : Colors.grey),
-                ]
               ],
             ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  void _showMessageOptions(String id, Map<String, dynamic> msg, bool isMe) {
-    if (msg['isDeleted'] == true) return;
-    showModalBottomSheet(
-      context: context,
-      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
-      builder: (context) => SafeArea(
-        child: Wrap(
-          children: [
-            ListTile(
-              leading: const Icon(Icons.reply),
-              title: const Text("Reply"),
-              onTap: () {
-                Navigator.pop(context);
-                setState(() => replyMessage = msg);
-                messageFocusNode.requestFocus();
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.delete_outline),
-              title: const Text("Delete for me"),
-              onTap: () {
-                Navigator.pop(context);
-                deleteMessage(id, false);
-              },
-            ),
-            if (isMe) ListTile(
-              leading: const Icon(Icons.delete, color: Colors.red),
-              title: const Text("Delete for everyone"),
-              onTap: () {
-                Navigator.pop(context);
-                deleteMessage(id, true);
-              },
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildInputSection() {
-    return Container(
-      padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        border: Border(top: BorderSide(color: Colors.grey.shade100)),
-      ),
-      child: Row(
-        children: [
-          Expanded(
-            child: TextField(
-              controller: messageController,
-              focusNode: messageFocusNode,
-              textCapitalization: TextCapitalization.sentences,
-              decoration: InputDecoration(
-                hintText: "Type a message...",
-                border: OutlineInputBorder(borderRadius: BorderRadius.circular(30), borderSide: BorderSide.none),
-                fillColor: const Color(0xFFF3F4F6),
-                filled: true,
-                contentPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
-              ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (sender != null)
+                  FutureBuilder(
+                    future: sender,
+                    builder: (_, s) => Text(
+                      s.data ?? 'Member',
+                      style: TextStyle(
+                        color: theme.colorScheme.primary,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                if (data['replyTo'] != null && !deleted)
+                  Container(
+                    margin: const EdgeInsets.only(bottom: 7),
+                    padding: const EdgeInsets.all(9),
+                    decoration: BoxDecoration(
+                      color: ink.withValues(alpha: .12),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text(
+                      data['replyTo'],
+                      style: TextStyle(color: ink, fontSize: 13),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                if (data['object'] != null)
+                  Icon(switch (data['kind']) {
+                    'voice' => Icons.graphic_eq,
+                    'pdf' => Icons.picture_as_pdf,
+                    'video' => Icons.play_circle,
+                    _ => Icons.photo_outlined,
+                  }, color: ink),
+                Text(
+                  deleted ? 'Message deleted' : data['text'],
+                  style: TextStyle(
+                    color: ink,
+                    fontSize: large ? 19 : 16,
+                    height: 1.35,
+                    fontStyle: deleted ? FontStyle.italic : null,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Wrap(
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: 4,
+                  children: [
+                    if (star) Icon(Icons.star, size: 14, color: ink),
+                    Text(
+                      '${data["edited"] != null ? "Edited · " : ""}$time',
+                      style: TextStyle(
+                        color: ink.withValues(alpha: .85),
+                        fontSize: 11,
+                      ),
+                    ),
+                    if (mine && !deleted)
+                      Icon(
+                        pending
+                            ? Icons.schedule
+                            : read
+                            ? Icons.done_all
+                            : Icons.check,
+                        size: 15,
+                        color: ink,
+                        semanticLabel: pending
+                            ? 'Queued'
+                            : read
+                            ? 'Read'
+                            : 'Sent',
+                      ),
+                  ],
+                ),
+                if (data['reactions'] != null)
+                  Text((data['reactions'] as Map).values.join(' ')),
+              ],
             ),
           ),
-          const SizedBox(width: 8),
-          GestureDetector(
-            onTap: sendMessage,
-            child: const CircleAvatar(
-              radius: 22,
-              backgroundColor: Color(0xFF6366F1),
-              child: Icon(Icons.send, color: Colors.white, size: 20),
-            ),
-          ),
-        ],
+        ),
       ),
     );
   }

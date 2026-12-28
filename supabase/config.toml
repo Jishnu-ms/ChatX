@@ -1,0 +1,4 @@
+project_id = "chatx"
+[functions.chatx]
+# The function verifies Firebase's issuer, signing key, audience and expiry.
+verify_jwt = false

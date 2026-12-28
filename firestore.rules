@@ -1,0 +1,148 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function uid() { return request.auth.uid; }
+    function signed() { return request.auth != null; }
+    function self(id) { return signed() && uid() == id; }
+    function data() { return request.resource.data; }
+    function changed(keys) { return data().diff(resource.data).affectedKeys().hasOnly(keys); }
+    function str(s,n) { return s is string && s.size() > 0 && s.size() <= n; }
+    function member(c) { return signed() && uid() in c.users; }
+    function room(id) { return /databases/$(database)/documents/chats/$(id); }
+    function blocked(a,b) { return exists(/databases/$(database)/documents/users/$(a)/blocks/$(b)); }
+    function openPair(u) { return u.size()==2 && !blocked(u[0],u[1]) && !blocked(u[1],u[0]); }
+    function canSend(c) {
+      return member(c) && (('owner' in c) ? (!c.announce || c.owner == uid()) :
+        (c.users.size()==1 || openPair(c.users)));
+    }
+    function bounded() { return request.query.limit <= 60; }
+    match /users/{id} {
+      allow get: if self(id);
+      allow create,update: if self(id) && data().keys().hasOnly(['username','email','isOnline','push','focus']);
+      match /prefs/{cid} {
+        allow read,write: if self(id);
+      }
+      match /blocks/{peer} {
+        allow read,delete: if self(id);
+        allow create: if self(id) && data().keys().hasOnly(['name']) && str(data().name,80);
+      }
+    }
+    match /reports/{id} {
+      allow create: if signed() && data().keys().hasOnly(['by','target','reason','created'])
+        && data().by==uid() && str(data().target,128) && str(data().reason,400) && data().created==request.time;
+    }
+    match /handles/{name} {
+      allow get: if signed();
+      allow create: if signed() && name.matches('[a-z0-9_]{3,24}') && data().keys().hasOnly(['uid'])
+        && data().uid == uid() && getAfter(/databases/$(database)/documents/profiles/$(uid())).data.handle==name;
+    }
+    match /profiles/{id} {
+      allow get: if signed();
+      allow list: if signed() && request.query.limit<=15;
+      allow create,update: if self(id) && data().keys().hasOnly(['name','handle','bio'])
+        && str(data().name,48) && data().bio is string && data().bio.size()<=140
+        && data().handle.matches('[a-z0-9_]{3,24}')
+        && (!exists(/databases/$(database)/documents/profiles/$(id)) || data().handle==resource.data.handle)
+        && getAfter(/databases/$(database)/documents/handles/$(data().handle)).data.uid==id;
+    }
+    match /chats/{cid} {
+      function group(c) {
+        return cid.matches('g-[a-zA-Z0-9]{20}') && c.users is list && c.users.size()<=16
+          && c.users.toSet().size()==c.users.size() && c.owner in c.users
+          && str(c.title,50) && c.announce is bool;
+      }
+      function direct(c) {
+        let u=c.users;
+        return u is list && (u==[uid()] && cid=='n-'+uid() ||
+          (u.size()==2 && u[0]!=u[1] && u[0].matches('[a-zA-Z0-9]+') && u[1].matches('[a-zA-Z0-9]+')
+          && u[0]<u[1] && cid==u[0]+'_'+u[1]));
+      }
+      function summary(c,previous) {
+        let path=/databases/$(database)/documents/chats/$(cid)/messages/$(c.lastId);
+        let msg=getAfter(path).data;
+        return c.lastId.matches('[a-zA-Z0-9]{20}') && !exists(path)
+          && c.lastTimestamp==request.time && msg.timestamp==request.time
+          && c.lastSender==uid() && msg.sender==uid() && c.lastMessage==msg.text
+          && c.seq==previous+1;
+      }
+      function receipt(c) {
+        return changed(['read']) && c.read.diff(resource.data.get('read',{})).affectedKeys().hasOnly([uid()])
+          && c.read[uid()] == resource.data.get('seq',0);
+      }
+      function renameLast(c) {
+        let m=getAfter(/databases/$(database)/documents/chats/$(cid)/messages/$(resource.data.lastId)).data;
+        return changed(['lastMessage']) && m.sender==uid() && c.lastMessage==m.text;
+      }
+      allow get: if signed() && (resource==null || member(resource.data));
+      allow list: if member(resource.data) && bounded();
+      allow create: if member(data()) && data().lastTimestamp==request.time &&
+        (('owner' in data() && data().owner==uid() && group(data())
+           && data().keys().hasOnly(['users','title','announce','owner','lastTimestamp','seq']) && data().seq==0)
+        || (data().keys().hasOnly(['users','lastTimestamp','lastMessage','lastId','lastSender','seq'])
+          && direct(data()) && canSend(data()) && summary(data(),0)));
+      allow update: if member(resource.data) &&
+        (receipt(data()) ||
+        (changed(['lastTimestamp','lastMessage','lastId','lastSender','seq','users'])
+          && data().users.size()==resource.data.users.size()
+          && data().users.toSet()==resource.data.users.toSet() && canSend(resource.data)
+          && summary(data(),resource.data.get('seq',0))) ||
+        (changed(['lastMessage']) && renameLast(data())) ||
+        ('owner' in resource.data && group(data()) &&
+          (resource.data.owner==uid() && changed(['title','announce','users','owner'])
+           || changed(['users']) && data().users==resource.data.users.removeAll([uid()]))));
+      match /messages/{mid} {
+        function parent() { return get(room(cid)).data; }
+        function validMessage(m,c) {
+          return canSend(c) && c.lastId==mid && c.lastTimestamp==request.time
+            && m.keys().hasOnly(['sender','timestamp','text','replyTo','replyId','kind','size','object'])
+            && m.timestamp==request.time && m.sender==uid() && str(m.text,4000)
+            && (!('replyTo' in m) || (str(m.replyTo,200) && str(m.replyId,128)))
+            && (m.kind=='text' && !('object' in m) ||
+              (m.kind in ['image','voice','pdf','video'] && m.object==cid+'/'+uid()+'/'+mid
+              && m.size is int && m.size>0 && m.size<=4194304));
+        }
+        function senderEdit() {
+          return resource.data.sender==uid() && resource.data.get('isDeleted',false)==false && canSend(parent())
+            && ((changed(['text','edited']) && data().edited==request.time && str(data().text,4000))
+              || (changed(['text','isDeleted','replyTo','replyId','object','size','kind','reactions'])
+                && data().isDeleted==true && data().text=='Message deleted' && data().kind=='text'
+                && !data().keys().hasAny(['replyTo','replyId','size','object','reactions'])))
+            && (parent().get('lastId','')!=mid || getAfter(room(cid)).data.lastMessage==data().text);
+        }
+        function reaction() {
+          return changed(['reactions']) && canSend(parent()) && !resource.data.get('isDeleted',false)
+            && data().reactions.diff(resource.data.get('reactions',{})).affectedKeys().hasOnly([uid()])
+            && data().reactions.get(uid(),'') in ['','❤️','👍','😂','😮','😢','🙏'];
+        }
+        allow get: if member(parent());
+        allow list: if member(parent()) && bounded();
+        allow create: if signed() && validMessage(data(),getAfter(room(cid)).data);
+        allow update: if member(parent()) && (reaction() || senderEdit() ||
+          (changed(['isSeen']) && resource.data.get('receiver','')==uid() && data().isSeen==true));
+      }
+    }
+    match /updates/{id} {
+      allow create: if signed() && data().keys().hasOnly(['by','audience','text','created','color'])
+        && data().by==uid() && data().created==request.time && str(data().text,500)
+        && data().audience is list && uid() in data().audience && data().audience.size()<=16
+        && data().color in [0,1,2,3];
+      allow read: if signed() && uid() in resource.data.audience && resource.data.created>request.time-duration.value(24,'h');
+      allow delete: if self(resource.data.by);
+    }
+    match /calls/{id} {
+      function callee() { return uid()==resource.data.users[1]; }
+      allow get: if member(resource.data);
+      allow list: if member(resource.data) && bounded();
+      allow create: if signed() && data().keys().hasOnly(['users','video','created','state','offer'])
+        && data().users[0]==uid() && data().users[1]!=uid() && openPair(data().users)
+        && data().created==request.time && data().state=='ringing'
+        && data().video is bool && str(data().offer,40000);
+      allow update: if member(resource.data) &&
+        (resource.data.state=='ringing' && callee() && changed(['state','answer'])
+          && data().state=='active' && str(data().answer,40000) && openPair(resource.data.users)
+          && request.time < resource.data.created+duration.value(60,'s')
+        || resource.data.state in ['ringing','active'] && changed(['state','ended'])
+          && data().ended==request.time && (data().state=='ended' || callee() && data().state=='declined'));
+    }
+  }
+}
