@@ -80,7 +80,7 @@ ThemeData design(bool dark, {int accent = 0, bool black = false}) {
       centerTitle: false,
       scrolledUnderElevation: 0,
       titleTextStyle: TextStyle(
-            fontFamily: 'Roboto',
+        fontFamily: 'Roboto',
         fontSize: 20,
         fontWeight: FontWeight.w700,
         letterSpacing: -.6,
@@ -270,7 +270,10 @@ class Avatar extends StatelessWidget {
               name.trim().isEmpty
                   ? '?'
                   : name.trim().characters.first.toUpperCase(),
-              style: const TextStyle(fontFamily: 'Roboto',fontWeight: FontWeight.bold),
+              style: const TextStyle(
+                fontFamily: 'Roboto',
+                fontWeight: FontWeight.bold,
+              ),
             ),
     );
   }

@@ -57,36 +57,41 @@ service cloud.firestore {
           (u.size()==2 && u[0]!=u[1] && u[0].matches('[a-zA-Z0-9]+') && u[1].matches('[a-zA-Z0-9]+')
           && u[0]<u[1] && cid==u[0]+'_'+u[1]));
       }
-      function summary(c,previous) {
+      function summary(c,previous,own) {
         let path=/databases/$(database)/documents/chats/$(cid)/messages/$(c.lastId);
         let msg=getAfter(path).data;
         return c.lastId.matches('[a-zA-Z0-9]{20}') && !exists(path)
           && c.lastTimestamp==request.time && msg.timestamp==request.time
           && c.lastSender==uid() && msg.sender==uid() && c.lastMessage==msg.text
-          && c.seq==previous+1;
+          && c.seq==previous+1 && c.own.diff(own).affectedKeys().hasOnly([uid()])
+          && c.own[uid()]==own.get(uid(),0)+1;
       }
       function receipt(c) {
-        return changed(['read']) && c.read.diff(resource.data.get('read',{})).affectedKeys().hasOnly([uid()])
+        return changed(['read','own','seenAt']) && c.own.diff(resource.data.get('own',{})).affectedKeys().hasOnly([uid()])
+          && c.own[uid()]==0 && c.seenAt.diff(resource.data.get('seenAt',{})).affectedKeys().hasOnly([uid()])
+          && c.seenAt[uid()]==resource.data.lastTimestamp && c.read.diff(resource.data.get('read',{})).affectedKeys().hasOnly([uid()])
           && c.read[uid()] == resource.data.get('seq',0);
       }
       function renameLast(c) {
-        let m=getAfter(/databases/$(database)/documents/chats/$(cid)/messages/$(resource.data.lastId)).data;
-        return changed(['lastMessage']) && m.sender==uid() && c.lastMessage==m.text;
+        let m=getAfter(/databases/$(database)/documents/chats/$(cid)/messages/$(c.lastId)).data;
+        return (changed(['lastMessage']) || (!('lastId' in resource.data)
+          && changed(['lastMessage','lastId']) && resource.data.lastTimestamp==m.timestamp))
+          && m.sender==uid() && c.lastMessage==m.text;
       }
       allow get: if signed() && (resource==null || member(resource.data));
       allow list: if member(resource.data) && bounded();
       allow create: if member(data()) && data().lastTimestamp==request.time &&
         (('owner' in data() && data().owner==uid() && group(data())
            && data().keys().hasOnly(['users','title','announce','owner','lastTimestamp','seq']) && data().seq==0)
-        || (data().keys().hasOnly(['users','lastTimestamp','lastMessage','lastId','lastSender','seq'])
-          && direct(data()) && canSend(data()) && summary(data(),0)));
+        || (data().keys().hasOnly(['users','lastTimestamp','lastMessage','lastId','lastSender','seq','own'])
+          && direct(data()) && canSend(data()) && summary(data(),0,{})));
       allow update: if member(resource.data) &&
         (receipt(data()) ||
-        (changed(['lastTimestamp','lastMessage','lastId','lastSender','seq','users'])
+        (changed(['lastTimestamp','lastMessage','lastId','lastSender','seq','own','users'])
           && data().users.size()==resource.data.users.size()
           && data().users.toSet()==resource.data.users.toSet() && canSend(resource.data)
-          && summary(data(),resource.data.get('seq',0))) ||
-        (changed(['lastMessage']) && renameLast(data())) ||
+          && summary(data(),resource.data.get('seq',0),resource.data.get('own',{}))) ||
+        (changed(['lastMessage','lastId']) && renameLast(data())) ||
         ('owner' in resource.data && group(data()) &&
           (resource.data.owner==uid() && changed(['title','announce','users','owner'])
            || changed(['users']) && data().users==resource.data.users.removeAll([uid()]))));
@@ -97,17 +102,23 @@ service cloud.firestore {
             && m.keys().hasOnly(['sender','timestamp','text','replyTo','replyId','kind','size','object'])
             && m.timestamp==request.time && m.sender==uid() && str(m.text,4000)
             && (!('replyTo' in m) || (str(m.replyTo,200) && str(m.replyId,128)))
-            && (m.kind=='text' && !('object' in m) ||
+            && (m.kind in ['text','poll'] && !('object' in m) ||
               (m.kind in ['image','voice','pdf','video'] && m.object==cid+'/'+uid()+'/'+mid
               && m.size is int && m.size>0 && m.size<=4194304));
         }
         function senderEdit() {
           return resource.data.sender==uid() && resource.data.get('isDeleted',false)==false && canSend(parent())
-            && ((changed(['text','edited']) && data().edited==request.time && str(data().text,4000))
-              || (changed(['text','isDeleted','replyTo','replyId','object','size','kind','reactions'])
+            && ((resource.data.get('kind','text')!='poll' && changed(['text','edited']) && data().edited==request.time && str(data().text,4000))
+              || (changed(['text','isDeleted','replyTo','replyId','object','size','kind','reactions','votes'])
                 && data().isDeleted==true && data().text=='Message deleted' && data().kind=='text'
-                && !data().keys().hasAny(['replyTo','replyId','size','object','reactions'])))
+                && !data().keys().hasAny(['replyTo','replyId','size','object','reactions','votes'])))
             && (parent().get('lastId','')!=mid || getAfter(room(cid)).data.lastMessage==data().text);
+        }
+        function vote() {
+          return changed(['votes']) && resource.data.get('kind','text')=='poll' && !resource.data.get('isDeleted',false)
+            && ('owner' in parent() || openPair(parent().users))
+            && data().votes.diff(resource.data.get('votes',{})).affectedKeys().hasOnly([uid()])
+            && data().votes[uid()] in ['Yes','No'];
         }
         function reaction() {
           return changed(['reactions']) && canSend(parent()) && !resource.data.get('isDeleted',false)
@@ -117,7 +128,7 @@ service cloud.firestore {
         allow get: if member(parent());
         allow list: if member(parent()) && bounded();
         allow create: if signed() && validMessage(data(),getAfter(room(cid)).data);
-        allow update: if member(parent()) && (reaction() || senderEdit() ||
+        allow update: if member(parent()) && (reaction() || vote() || senderEdit() ||
           (changed(['isSeen']) && resource.data.get('receiver','')==uid() && data().isSeen==true));
       }
     }

@@ -105,7 +105,14 @@ void main() {
         ),
       );
       await tester.pump();
-      if(render&&sample=='welcome'){await tester.runAsync(()async{await precacheImage(const AssetImage('assets/chatx.png'),tester.element(find.byType(LoginScreen)));});}
+      if (render && sample == 'welcome') {
+        await tester.runAsync(() async {
+          await precacheImage(
+            const AssetImage('assets/chatx.png'),
+            tester.element(find.byType(LoginScreen)),
+          );
+        });
+      }
       await tester.pump(const Duration(milliseconds: 800));
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);

@@ -1,3 +1,4 @@
+import '../core/outbox.dart';
 import 'dart:async';
 import 'package:cloud_firestore/cloud_firestore.dart' hide Settings;
 import 'package:firebase_messaging/firebase_messaging.dart';
@@ -38,6 +39,12 @@ class _ChatListScreenState extends State<ChatListScreen> {
   Room? current;
   Doc? cursor;
   int tab = 0;
+  late final outbox = Outbox(store);
+  Timer? tasks;
+  void runTasks() {
+    outbox.process(context).catchError((_) {});
+  }
+
   @override
   void initState() {
     super.initState();
@@ -61,12 +68,15 @@ class _ChatListScreenState extends State<ChatListScreen> {
         if (s.docs.isEmpty || !mounted) return;
         final d = s.docs.first;
         if (incoming(d, store.uid) &&
-            ModalRoute.of(context)?.isCurrent == true) {
+            !callInProgress &&
+            prefs[directId(store.uid, d['users'][0])]?['mute'] != true) {
           openCall(context, store, d);
         }
       }, onError: (_) {}),
     );
     if (Bridge.pushSupported) notifications();
+    tasks = Timer.periodic(const Duration(seconds: 30), (_) => runTasks());
+    runTasks();
   }
 
   Future<void> notifications() async {
@@ -114,6 +124,7 @@ class _ChatListScreenState extends State<ChatListScreen> {
 
   @override
   void dispose() {
+    tasks?.cancel();
     for (final s in subs) {
       s.cancel();
     }
@@ -275,6 +286,13 @@ class _ChatListScreenState extends State<ChatListScreen> {
                 icon: const Icon(Icons.close),
               ),
         actions: [
+          if (tab == 0 && selected.isEmpty)
+            IconButton(
+              tooltip: 'Scheduled & reminders',
+              onPressed: () =>
+                  guard(context, () => outbox.manage(context, open)),
+              icon: const Icon(Icons.schedule_rounded),
+            ),
           if (selected.isNotEmpty)
             PopupMenuButton<String>(
               onSelected: (k) => action(k, selected),

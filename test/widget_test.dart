@@ -1,3 +1,6 @@
+import 'package:chat_app/features/media/media.dart';
+import 'package:image/image.dart' as im;
+import 'dart:typed_data';
 import 'package:chat_app/core/store.dart';
 import 'package:chat_app/core/ui.dart';
 import 'package:chat_app/screens/chat_screen.dart';
@@ -9,6 +12,29 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test(
+    'media preparation bounds size, preserves aspect ratio and rejects garbage',
+    () {
+      final raw = im.encodePng(im.Image(width: 1600, height: 800));
+      final jpg = compress((raw, false));
+      expect(jpg.length, lessThan(maxMedia));
+      expect(im.decodeJpg(jpg)!.width, 1280);
+      expect(im.decodeJpg(jpg)!.height, 640);
+      expect(im.decodeJpg(compress((raw, true)))!.width, 1600);
+      expect(() => compress((Uint8List(32), false)), throwsA(isA<Notice>()));
+    },
+  );
+  test('locked conversation suppresses search and inbox previews', () {
+    final room = Room('a_b', {
+      'users': ['a', 'b'],
+      'lastMessage': 'private',
+      'seq': 4,
+      'read': {'a': 1},
+      'own': {'a': 2},
+    });
+    expect(room.preview({'lock': true}), 'Locked conversation');
+    expect(room.unread('a'), 1);
+  });
   test('legacy direct IDs and note namespace', () {
     expect(directId('xyz', 'abc'), 'abc_xyz');
     expect(directId('abc', 'xyz'), 'abc_xyz');
@@ -40,6 +66,12 @@ void main() {
     expect(parent['lastId'], ref.id);
     expect(parent['lastMessage'], (await ref.get()).data()!['text']);
     expect(Room(room.id, parent).unread(b.uid), 1);
+    expect(Room(room.id, parent).unread(a.uid), 0);
+    await b.send(room, b.message(room.id), 'Hi');
+    expect(
+      Room(room.id, (await b.chat(room.id).get()).data()!).unread(a.uid),
+      1,
+    );
     await a.hide(room.id, ref.id);
     expect(
       Room(room.id, parent).preview((await a.pref(room.id).get()).data()!),

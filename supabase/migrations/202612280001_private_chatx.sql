@@ -13,6 +13,9 @@ create table public.chatx_usage (id text primary key, amount bigint not null, up
 alter table public.chatx_devices enable row level security;
 alter table public.chatx_events enable row level security;
 alter table public.chatx_usage enable row level security;
+create policy chatx_server_devices on public.chatx_devices for all to service_role using (true) with check (true);
+create policy chatx_server_events on public.chatx_events for all to service_role using (true) with check (true);
+create policy chatx_server_usage on public.chatx_usage for all to service_role using (true) with check (true);
 revoke all on public.chatx_devices,public.chatx_events,public.chatx_usage from public,anon,authenticated;
 grant all on public.chatx_devices,public.chatx_events,public.chatx_usage to service_role;
 create function public.chatx_reserve(k text, n bigint, cap bigint) returns boolean language plpgsql

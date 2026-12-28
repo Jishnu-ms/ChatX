@@ -36,9 +36,10 @@ class Room {
   int get seq => data['seq'] ?? 0;
   int read(String uid) => data['read']?[uid] ?? 0;
   int unread(String uid) =>
-      data['lastSender'] == uid ? 0 : (seq - read(uid)).clamp(0, seq);
-  String preview(Data prefs) =>
-      visible(prefs, data['lastId'] ?? '', data['lastTimestamp'])
+      (seq - read(uid) - ((data['own']?[uid] as int?) ?? 0)).clamp(0, seq);
+  String preview(Data prefs) => prefs['lock'] == true
+      ? 'Locked conversation'
+      : visible(prefs, data['lastId'] ?? '', data['lastTimestamp'])
       ? data['lastMessage'] ?? 'Group created'
       : 'Message hidden';
 }
@@ -131,6 +132,7 @@ class Store {
       'lastSender': uid,
       'lastMessage': text,
       'seq': FieldValue.increment(1),
+      'own': {uid: FieldValue.increment(1)},
     }, SetOptions(merge: true));
     await batch.commit();
     if (!room.notes) unawaited(Bridge.notify(room.id, ref.id));
@@ -158,6 +160,7 @@ class Store {
             'replyId',
             'replyTo',
             'reactions',
+            'votes',
           ])
             key: FieldValue.delete(),
         },
@@ -165,7 +168,10 @@ class Store {
       if (room.data()?['lastId'] == ref.id ||
           (room.data()?['lastId'] == null &&
               room.data()?['lastTimestamp'] == msg.data()?['timestamp'])) {
-        tx.update(parent, {'lastMessage': text});
+        tx.update(parent, {
+          'lastMessage': text,
+          if (room.data()?['lastId'] == null) 'lastId': ref.id,
+        });
       }
     });
   }

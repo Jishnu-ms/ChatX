@@ -336,6 +336,9 @@ class _ViewerState extends State<Viewer> {
   File? file;
   String get kind => widget.message['kind'];
   Future<Uint8List> fetch() async {
+    if (kIsWeb && (kind == 'video' || kind == 'voice')) {
+      throw const Notice('Open this recording on Android.');
+    }
     final bytes = await Bridge.request(
       'download',
       room: widget.message.reference.parent.parent!.id,
