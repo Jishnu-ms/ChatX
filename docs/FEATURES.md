@@ -1,6 +1,6 @@
 # ChatX 1.1 feature and verification report
 
-This branch is suitable for review and isolated testing. It is not ready for general release. The live service, default branch, user accounts, conversations and billing configuration were left alone.
+This branch is suitable for review and isolated testing. It is not ready for general release. No production services, user accounts, conversations or billing configuration were modified during implementation. [PR #1](https://github.com/Jishnu-ms/ChatX/pull/1) merged only the first implementation commit during testing. The verification below covers the subsequent feature branch, including its revised rules. Keep the client and rules at the same revision.
 
 ## Implemented and verified
 
