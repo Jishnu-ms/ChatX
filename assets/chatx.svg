@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>ChatX • Two voices</title>
+  <defs>
+    <linearGradient id="ink" x1="0" x2="1" y1="1" y2="0">
+      <stop stop-color="#3320CA"/>
+      <stop offset=".48" stop-color="#5238ED"/>
+      <stop offset="1" stop-color="#882CF7"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#ink)"/>
+  <path fill="white" d="M251 241 H361 Q397 241 421 270 L512 376 L609 268 Q632 241 670 241 H783 C849 241 874 308 829 355 L623 573 H700 L772 515 Q786 503 784 524 L777 586 C884 610 873 783 771 783 H663 Q627 783 603 754 L512 648 L415 756 Q392 783 354 783 H241 C175 783 150 716 195 669 L401 451 H324 L252 509 Q238 521 240 500 L247 438 C140 414 151 241 251 241 Z"/>
+</svg>

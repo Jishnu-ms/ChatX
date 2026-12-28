@@ -43,3 +43,11 @@ app.*.map.json
 /android/app/debug
 /android/app/profile
 /android/app/release
+node_modules/
+.env*
+*.jks
+*.keystore
+key.properties
+*service-account*.json
+firebase-debug*
+.emulators/

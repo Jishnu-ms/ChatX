@@ -1,212 +1,566 @@
-import 'package:chat_app/screens/login_screen.dart';
-import 'package:flutter/material.dart';
-import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:firebase_auth/firebase_auth.dart';
+import 'dart:async';
+import 'package:cloud_firestore/cloud_firestore.dart' hide Settings;
+import 'package:firebase_messaging/firebase_messaging.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter/services.dart';
+import 'package:intl/intl.dart';
+import '../core/store.dart';
+import '../core/ui.dart';
+import '../features/calls/calls.dart';
+import '../features/settings/settings.dart';
+import '../features/updates/updates.dart';
+import '../features/notifications/bridge.dart';
 import 'chat_screen.dart';
 import 'user_list_screen.dart';
 
 class ChatListScreen extends StatefulWidget {
+  const ChatListScreen(this.store, this.style, {super.key});
+  final Store store;
+  final Style style;
   @override
   State<ChatListScreen> createState() => _ChatListScreenState();
 }
 
 class _ChatListScreenState extends State<ChatListScreen> {
-  final currentUser = FirebaseAuth.instance.currentUser!;
-  String searchQuery = "";
-  bool isSearching = false;
-
-  void _deleteEntireChat(String chatId) async {
-    final bool? confirm = await showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        title: const Text("Delete this chat?"),
-        content: const Text("All messages will be permanently removed."),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text("Cancel", style: TextStyle(color: Colors.grey)),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text("Delete", style: TextStyle(color: Colors.red, fontWeight: FontWeight.bold)),
-          ),
-        ],
-      ),
+  Store get store => widget.store;
+  final subs = <StreamSubscription>[];
+  final rooms = <String, Room>{},
+      prefs = <String, Data>{},
+      titles = <String, String>{};
+  final selected = <String>{};
+  String search = '', filter = 'All';
+  bool loading = true,
+      more = false,
+      paging = false,
+      wide = false,
+      ready = false;
+  String? error;
+  Room? current;
+  Doc? cursor;
+  int tab = 0;
+  @override
+  void initState() {
+    super.initState();
+    subs.add(
+      store.inbox.limit(35).snapshots().listen(receive, onError: failed),
     );
+    subs.add(
+      store.me.collection('prefs').snapshots().listen((s) {
+        if (!mounted) return;
+        setState(() {
+          prefs.clear();
+          for (final p in s.docs) {
+            prefs[p.id] = p.data();
+          }
+          ready = true;
+        });
+      }, onError: failed),
+    );
+    subs.add(
+      callQuery(store).limit(1).snapshots().listen((s) {
+        if (s.docs.isEmpty || !mounted) return;
+        final d = s.docs.first;
+        if (incoming(d, store.uid) &&
+            ModalRoute.of(context)?.isCurrent == true) {
+          openCall(context, store, d);
+        }
+      }, onError: (_) {}),
+    );
+    if (Bridge.pushSupported) notifications();
+  }
 
-    if (confirm == true) {
-      final chatRef = FirebaseFirestore.instance.collection('chats').doc(chatId);
-      final messages = await chatRef.collection('messages').get();
-      for (var doc in messages.docs) {
-        await doc.reference.delete();
+  Future<void> notifications() async {
+    subs.add(
+      FirebaseMessaging.onMessage.listen((m) {
+        if (mounted) {
+          toast(
+            context,
+            m.data['kind'] == 'call' ? 'Incoming call' : 'New message',
+          );
+        }
+      }),
+    );
+    subs.add(FirebaseMessaging.onMessageOpenedApp.listen(deepLink));
+    subs.add(
+      FirebaseMessaging.instance.onTokenRefresh.listen((token) => sync(token)),
+    );
+    try {
+      final initial = await FirebaseMessaging.instance.getInitialMessage();
+      if (mounted && initial != null) deepLink(initial);
+      await sync(null);
+    } catch (_) {}
+  }
+
+  Future<void> sync(String? token) async {
+    try {
+      if ((await store.me.get()).data()?['push'] == true && mounted) {
+        await Bridge.register(refresh: token);
       }
-      await chatRef.delete();
+    } catch (_) {}
+  }
+
+  Future<void> deepLink(RemoteMessage m) async {
+    final id = m.data['room'];
+    if (!mounted || id is! String) return;
+    if (m.data['kind'] == 'call') {
+      setState(() => tab = 2);
+      return;
     }
+    await guard(context, () async {
+      final d = await store.chat(id).get();
+      if (mounted && d.exists) await open(Room(id, d.data()!));
+    });
+  }
+
+  @override
+  void dispose() {
+    for (final s in subs) {
+      s.cancel();
+    }
+    super.dispose();
+  }
+
+  void failed(Object e) {
+    if (mounted) setState(() => error = friendly(e));
+  }
+
+  void receive(QuerySnapshot<Data> s, {bool next = false}) {
+    if (!mounted) return;
+    if (next || cursor == null || rooms.length <= 35) {
+      cursor = s.docs.lastOrNull;
+      more = s.size == 35;
+    }
+    if (!next) {
+      for (final change in s.docChanges) {
+        if (change.type == DocumentChangeType.removed) {
+          rooms.remove(change.doc.id);
+          titles.remove(change.doc.id);
+        }
+      }
+    }
+    for (final doc in s.docs) {
+      final room = Room(doc.id, doc.data());
+      rooms[doc.id] = room;
+      if (room.group) {
+        titles[doc.id] = doc['title'];
+      } else if (!titles.containsKey(doc.id)) {
+        store
+            .title(room)
+            .then((n) {
+              if (mounted) setState(() => titles[doc.id] = n);
+            })
+            .catchError((Object e) {
+              if (mounted) {
+                setState(() => titles[doc.id] = safeName(room.peer(store.uid)));
+              }
+            });
+      }
+    }
+    setState(() {
+      loading = false;
+      paging = false;
+      error = null;
+    });
+  }
+
+  Future<void> older() async {
+    if (cursor == null || paging) return;
+    setState(() => paging = true);
+    await guard(context, () async {
+      receive(
+        await store.inbox.startAfterDocument(cursor!).limit(35).get(),
+        next: true,
+      );
+    });
+    if (mounted) setState(() => paging = false);
+  }
+
+  Future<void> open(Room c) async {
+    if (selected.isNotEmpty) {
+      toggle(c.id);
+      return;
+    }
+    final name = await store
+        .title(c)
+        .catchError((_) => titles[c.id] ?? 'Conversation');
+    if (!mounted) return;
+    if (wide) {
+      setState(() {
+        tab = 0;
+        current = c;
+        titles[c.id] = name;
+      });
+      return;
+    }
+    await Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => ChatScreen(store, c, name)),
+    );
+  }
+
+  void toggle(String id) {
+    HapticFeedback.selectionClick();
+    setState(() {
+      if (!selected.add(id)) selected.remove(id);
+    });
+  }
+
+  Future<void> action(String key, Iterable<String> ids) async {
+    final keys = ids.toList();
+    if (keys.isEmpty) return;
+    String? folder;
+    if (key == 'folder') {
+      folder = await prompt(context, 'Folder name', limit: 24);
+      if (folder == null) return;
+    }
+    if (!mounted) return;
+    if (key == 'clear' &&
+        !await confirm(
+          context,
+          'Clear for you?',
+          'Earlier messages will be hidden only for you. New messages can return the chat to your inbox.',
+        )) {
+      return;
+    }
+    if (!mounted) return;
+    final value = prefs[keys.first]?[key] != true;
+    await guard(context, () async {
+      final batch = store.db.batch();
+      for (final id in keys) {
+        batch.set(store.pref(id), switch (key) {
+          'clear' => {'clear': FieldValue.serverTimestamp()},
+          'folder' => {'folder': folder},
+          _ => {key: value},
+        }, SetOptions(merge: true));
+      }
+      await batch.commit();
+      if (mounted) {
+        setState(() {
+          selected.clear();
+          if (key == 'clear') current = null;
+        });
+      }
+    });
   }
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: const Color(0xFFF8F9FD),
+    final labels = switch (widget.style.language) {
+      'ml' => ['ചാറ്റുകൾ', 'അപ്ഡേറ്റുകൾ', 'കോളുകൾ', 'ക്രമീകരണം'],
+      'hi' => ['चैट', 'अपडेट', 'कॉल', 'सेटिंग'],
+      _ => ['Chats', 'Updates', 'Calls', 'Settings'],
+    };
+    final list = rooms.values.where((c) {
+      final p = prefs[c.id] ?? {};
+      return visible({'clear': p['clear']}, '', c.data['lastTimestamp']);
+    }).toList();
+    final unread = list
+        .where((c) => prefs[c.id]?['mute'] != true)
+        .fold<int>(0, (a, c) => a + c.unread(store.uid));
+    wide = MediaQuery.sizeOf(context).width >= 840;
+    final home = Scaffold(
       appBar: AppBar(
-        elevation: 0,
-        backgroundColor: Colors.white,
-        centerTitle: false,
-        title: isSearching 
-          ? TextField(
-              autofocus: true,
-              decoration: const InputDecoration(hintText: "Search chats...", border: InputBorder.none),
-              onChanged: (val) => setState(() => searchQuery = val.toLowerCase()),
-            )
-          : const Text("Chats", style: TextStyle(color: Colors.black, fontSize: 24, fontWeight: FontWeight.bold)),
+        toolbarHeight: 76,
+        title: selected.isEmpty
+            ? Text(
+                labels[tab],
+                style: Theme.of(context).textTheme.headlineLarge,
+              )
+            : Text('${selected.length} selected'),
+        leading: selected.isEmpty
+            ? null
+            : IconButton(
+                tooltip: 'Cancel selection',
+                onPressed: () => setState(selected.clear),
+                icon: const Icon(Icons.close),
+              ),
         actions: [
-          IconButton(
-            icon: Icon(isSearching ? Icons.close : Icons.search, color: Colors.black54),
-            onPressed: () => setState(() { isSearching = !isSearching; searchQuery = ""; }),
-          ),
-          IconButton(
-            icon: const Icon(Icons.logout_rounded, color: Colors.redAccent, size: 24),
-            onPressed: () => _showLogoutDialog(context),
-          ),
-          IconButton(
-            icon: const Icon(Icons.add, color: Colors.indigoAccent, size: 28),
-            onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => UserListScreen())),
-          )
+          if (selected.isNotEmpty)
+            PopupMenuButton<String>(
+              onSelected: (k) => action(k, selected),
+              itemBuilder: (_) => [
+                for (final entry in const {
+                  'pin': 'Toggle pin',
+                  'archive': 'Toggle archive',
+                  'favorite': 'Toggle favorite',
+                  'mute': 'Toggle mute',
+                  'folder': 'Move to folder',
+                  'clear': 'Clear for me',
+                }.entries)
+                  PopupMenuItem(value: entry.key, child: Text(entry.value)),
+              ],
+            )
+          else if (tab == 0)
+            IconButton(
+              tooltip: 'Private notes',
+              onPressed: () => open(Room.direct(store.uid, store.uid)),
+              icon: const Icon(Icons.bookmark_border_rounded),
+            ),
+          const SizedBox(width: 10),
         ],
       ),
-      body: StreamBuilder(
-        stream: FirebaseFirestore.instance
-            .collection('chats')
-            .where('users', arrayContains: currentUser.uid)
-            .snapshots(),
-        builder: (context, snapshot) {
-          if (!snapshot.hasData) return const Center(child: CircularProgressIndicator());
+      body: switch (tab) {
+        1 => Updates(store, list, titles),
+        2 => CallLog(store),
+        3 => Settings(store, widget.style),
+        _ => inbox(list),
+      },
+      floatingActionButton: tab != 0 || selected.isNotEmpty
+          ? null
+          : FloatingActionButton(
+              tooltip: 'New chat',
+              onPressed: () async {
+                final c = await Navigator.push<Room>(
+                  context,
+                  MaterialPageRoute(builder: (_) => UserListScreen(store)),
+                );
+                if (mounted && c != null) await open(c);
+              },
+              child: const Icon(Icons.edit_square),
+            ),
+      bottomNavigationBar: NavigationBar(
+        selectedIndex: tab,
+        onDestinationSelected: (i) => setState(() {
+          tab = i;
+          selected.clear();
+        }),
+        destinations: [
+          for (int i = 0; i < 4; i++)
+            NavigationDestination(
+              label: labels[i],
+              icon: Badge(
+                isLabelVisible: i == 0 && unread > 0,
+                label: Text(unread > 99 ? '99+' : '$unread'),
+                child: Icon(
+                  [
+                    Icons.chat_bubble_outline_rounded,
+                    Icons.auto_awesome_motion_outlined,
+                    Icons.call_outlined,
+                    Icons.tune_rounded,
+                  ][i],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+    if (!wide || tab != 0) return home;
+    return Row(
+      children: [
+        SizedBox(width: 370, child: home),
+        const VerticalDivider(width: 1),
+        Expanded(
+          child: current == null
+              ? const Scaffold(
+                  body: Empty(
+                    Icons.forum_outlined,
+                    'ChatX',
+                    'Select a conversation to start.',
+                  ),
+                )
+              : ChatScreen(
+                  store,
+                  current!,
+                  titles[current!.id] ?? 'Conversation',
+                  key: ValueKey(current!.id),
+                  close: () => setState(() => current = null),
+                ),
+        ),
+      ],
+    );
+  }
 
-          final chats = snapshot.data!.docs;
-          if (chats.isEmpty) return const Center(child: Text("No conversations"));
-
-          return ListView.builder(
-            padding: const EdgeInsets.all(16),
-            itemCount: chats.length,
-            itemBuilder: (context, index) {
-              final chat = chats[index];
-              final users = List<String>.from(chat['users']);
-              final otherUserId = users.firstWhere((id) => id != currentUser.uid);
-
-              return FutureBuilder<DocumentSnapshot>(
-                future: FirebaseFirestore.instance.collection('users').doc(otherUserId).get(),
-                builder: (context, userSnap) {
-                  if (!userSnap.hasData) return const SizedBox();
-                  final userData = userSnap.data!;
-                  final userName = userData['username'].toString();
-
-                  if (searchQuery.isNotEmpty && !userName.toLowerCase().contains(searchQuery)) {
-                    return const SizedBox();
-                  }
-
-                  return Padding(
-                    padding: const EdgeInsets.only(bottom: 12),
-                    child: InkWell(
-                      onTap: () => Navigator.push(
-                        context,
-                        MaterialPageRoute(builder: (_) => ChatScreen(receiverId: otherUserId, receiverEmail: userData['email'])),
+  Widget inbox(List<Room> list) {
+    if (error != null) {
+      return Empty(Icons.cloud_off_outlined, 'Inbox unavailable', error!);
+    }
+    if (loading || !ready) {
+      return ListView(
+        children: [
+          for (int i = 0; i < 5; i++)
+            const ListTile(
+              leading: CircleAvatar(),
+              title: LinearProgressIndicator(minHeight: 6),
+              subtitle: SizedBox(height: 16),
+            ),
+        ],
+      );
+    }
+    final folders = {
+      'All',
+      'Unread',
+      'Favorites',
+      'Groups',
+      'Archived',
+      'Personal',
+      'Work',
+      'College',
+      'Family',
+      for (final p in prefs.values)
+        if (p['folder'] != null) p['folder'] as String,
+    };
+    list.removeWhere((c) {
+      final p = prefs[c.id] ?? {};
+      final match = switch (filter) {
+        'All' || 'Archived' => true,
+        'Unread' => c.unread(store.uid) > 0,
+        'Favorites' => p['favorite'] == true,
+        'Groups' => c.group,
+        _ => p['folder'] == filter,
+      };
+      return !match ||
+          (p['archive'] == true) != (filter == 'Archived') ||
+          ![
+            titles[c.id] ?? '',
+            c.preview(p),
+          ].any((s) => s.toLowerCase().contains(search));
+    });
+    list.sort((a, b) {
+      final pin =
+          (prefs[b.id]?['pin'] == true ? 1 : 0) -
+          (prefs[a.id]?['pin'] == true ? 1 : 0);
+      return pin != 0
+          ? pin
+          : ((b.data['lastTimestamp'] as Timestamp?)?.seconds ?? 1 << 40)
+                .compareTo(
+                  (a.data['lastTimestamp'] as Timestamp?)?.seconds ?? 1 << 40,
+                );
+    });
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: TextField(
+            onChanged: (v) => setState(() => search = v.trim().toLowerCase()),
+            decoration: const InputDecoration(
+              hintText: 'Search chats and latest messages',
+              prefixIcon: Icon(Icons.search_rounded),
+            ),
+          ),
+        ),
+        SizedBox(
+          height: 68,
+          child: ListView(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            children: [
+              for (final f in folders)
+                Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: ChoiceChip(
+                    showCheckmark: false,
+                    selected: filter == f,
+                    label: Text(f),
+                    onSelected: (_) => setState(() => filter = f),
+                  ),
+                ),
+            ],
+          ),
+        ),
+        Expanded(
+          child: list.isEmpty && !more
+              ? const Empty(
+                  Icons.mark_chat_unread_outlined,
+                  'Nothing here yet',
+                  'Start a conversation or choose another filter.',
+                )
+              : ListView.builder(
+                  padding: const EdgeInsets.only(bottom: 100),
+                  itemCount: list.length + (more ? 1 : 0),
+                  itemBuilder: (_, i) {
+                    if (i == list.length) {
+                      return TextButton(
+                        onPressed: paging ? null : older,
+                        child: Text(paging ? 'Loading…' : 'Older chats'),
+                      );
+                    }
+                    final c = list[i],
+                        p = prefs[c.id] ?? {},
+                        name = titles[c.id] ?? 'Conversation',
+                        count = c.unread(store.uid),
+                        dt = timeOf(c.data['lastTimestamp']);
+                    return Dismissible(
+                      key: ValueKey(c.id),
+                      direction: DismissDirection.endToStart,
+                      confirmDismiss: (_) async {
+                        await action('archive', [c.id]);
+                        return false;
+                      },
+                      background: const Align(
+                        alignment: Alignment.centerRight,
+                        child: Icon(Icons.archive_outlined),
                       ),
-                      borderRadius: BorderRadius.circular(20),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                        decoration: BoxDecoration(
-                          color: Colors.white,
-                          borderRadius: BorderRadius.circular(20),
-                          boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.02), blurRadius: 15, offset: const Offset(0, 5))],
+                      child: ListTile(
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 18,
+                          vertical: 6,
                         ),
-                        child: Row(
+                        selected:
+                            selected.contains(c.id) ||
+                            wide && c.id == current?.id,
+                        leading: Avatar(
+                          name,
+                          icon: selected.contains(c.id)
+                              ? Icons.check
+                              : c.notes
+                              ? Icons.bookmark
+                              : c.group
+                              ? Icons.group_rounded
+                              : null,
+                        ),
+                        title: Row(
                           children: [
-                            CircleAvatar(
-                              radius: 26,
-                              backgroundColor: Colors.indigoAccent.withOpacity(0.1),
-                              child: Text(userName[0].toUpperCase(), style: const TextStyle(color: Colors.indigoAccent, fontWeight: FontWeight.bold, fontSize: 18)),
-                            ),
-                            const SizedBox(width: 14),
                             Expanded(
                               child: Text(
-                                userName, 
-                                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 17),
+                                name,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context).textTheme.titleMedium,
                               ),
                             ),
-                            // --- ROW ALIGNED DOTS AND COUNT ---
-                            Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                StreamBuilder<QuerySnapshot>(
-                                  stream: FirebaseFirestore.instance
-                                      .collection('chats')
-                                      .doc(chat.id)
-                                      .collection('messages')
-                                      .where('receiver', isEqualTo: currentUser.uid)
-                                      .where('isSeen', isEqualTo: false)
-                                      .snapshots(),
-                                  builder: (context, unreadSnap) {
-                                    if (!unreadSnap.hasData || unreadSnap.data!.docs.isEmpty) return const SizedBox();
-                                    return Container(
-                                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                                      decoration: BoxDecoration(color: const Color(0xFF6366F1), borderRadius: BorderRadius.circular(12)),
-                                      child: Text(
-                                        unreadSnap.data!.docs.length.toString(),
-                                        style: const TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.bold),
-                                      ),
-                                    );
-                                  },
-                                ),
-                                PopupMenuButton<String>(
-                                  padding: EdgeInsets.zero,
-                                  icon: const Icon(Icons.more_vert, color: Colors.grey, size: 22),
-                                  onSelected: (value) { if (value == 'delete') _deleteEntireChat(chat.id); },
-                                  itemBuilder: (context) => [
-                                    const PopupMenuItem(value: 'delete', child: Text("Delete", style: TextStyle(color: Colors.red))),
-                                  ],
-                                ),
-                              ],
-                            ),
+                            if (p['pin'] == true)
+                              const Icon(Icons.push_pin, size: 15),
+                            if (p['mute'] == true)
+                              const Icon(
+                                Icons.notifications_off_outlined,
+                                size: 15,
+                              ),
                           ],
                         ),
+                        subtitle: Text(
+                          c.preview(p),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        trailing: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          crossAxisAlignment: CrossAxisAlignment.end,
+                          children: [
+                            if (dt != null)
+                              Text(
+                                (DateUtils.isSameDay(dt, DateTime.now())
+                                        ? DateFormat.Hm()
+                                        : DateFormat.MMMd())
+                                    .format(dt),
+                                style: Theme.of(context).textTheme.labelSmall,
+                              ),
+                            if (count > 0)
+                              Badge(
+                                backgroundColor: Theme.of(
+                                  context,
+                                ).colorScheme.primary,
+                                label: Text(count > 99 ? '99+' : '$count'),
+                              ),
+                          ],
+                        ),
+                        onLongPress: () => toggle(c.id),
+                        onTap: () => open(c),
                       ),
-                    ),
-                  );
-                },
-              );
-            },
-          );
-        },
-      ),
+                    );
+                  },
+                ),
+        ),
+      ],
     );
   }
 }
-
-void _showLogoutDialog(BuildContext context) {
-  showDialog(
-    context: context,
-    builder: (context) => AlertDialog(
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-      title: const Text("Logout", style: TextStyle(fontWeight: FontWeight.bold)),
-      content: const Text("Are you sure you want to log out?"),
-      actions: [
-        TextButton(onPressed: () => Navigator.pop(context), child: const Text("Cancel")),
-        ElevatedButton(
-          style: ElevatedButton.styleFrom(backgroundColor: Colors.redAccent.withOpacity(0.1), foregroundColor: Colors.redAccent, elevation: 0),
-          onPressed: () async {
-            await FirebaseAuth.instance.signOut();
-            Navigator.of(context).pushAndRemoveUntil(MaterialPageRoute(builder: (context) => LoginScreen()), (route) => false);
-          },
-          child: const Text("Logout"),
-        ),
-      ],
-    ),
-  );
-}
-
-// Keep the _showLogoutDialog function below as per your current code...
-
-// --- LOGOUT DIALOG REMAINS SAME ---

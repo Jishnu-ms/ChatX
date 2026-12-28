@@ -1,30 +1,125 @@
-// This is a basic Flutter widget test.
-//
-// To perform an interaction with a widget in your test, use the WidgetTester
-// utility in the flutter_test package. For example, you can send tap and scroll
-// gestures. You can also use WidgetTester to find child widgets in the widget
-// tree, read text, and verify that the values of widget properties are correct.
-
-import 'package:flutter/material.dart';
+import 'package:chat_app/core/store.dart';
+import 'package:chat_app/core/ui.dart';
+import 'package:chat_app/screens/chat_screen.dart';
+import 'package:chat_app/screens/login_screen.dart';
+import 'package:chat_app/features/settings/settings.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:fake_cloud_firestore/fake_cloud_firestore.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-import 'package:chat_app/main.dart';
-
 void main() {
-  testWidgets('Counter increments smoke test', (WidgetTester tester) async {
-    // Build our app and trigger a frame.
-    await tester.pumpWidget( MyApp());
-
-    // Verify that our counter starts at 0.
-    expect(find.text('0'), findsOneWidget);
-    expect(find.text('1'), findsNothing);
-
-    // Tap the '+' icon and trigger a frame.
-    await tester.tap(find.byIcon(Icons.add));
-    await tester.pump();
-
-    // Verify that our counter has incremented.
-    expect(find.text('0'), findsNothing);
-    expect(find.text('1'), findsOneWidget);
+  test('legacy direct IDs and note namespace', () {
+    expect(directId('xyz', 'abc'), 'abc_xyz');
+    expect(directId('abc', 'xyz'), 'abc_xyz');
+    expect(directId('abc', 'abc'), 'n-abc');
+  });
+  test('clearing hides the cutoff, never later messages', () {
+    final t = Timestamp(123, 42);
+    expect(visible({'clear': t}, 'a', t), isFalse);
+    expect(visible({'clear': t}, 'b', Timestamp(123, 43)), isTrue);
+    expect(
+      visible(
+        {
+          'hidden': ['b'],
+        },
+        'b',
+        Timestamp(124, 0),
+      ),
+      isFalse,
+    );
+    expect(visible({}, 'b', t), isTrue);
+  });
+  test('shared document survives both private deletion operations', () async {
+    final db = FakeFirebaseFirestore(),
+        a = Store('amy', db),
+        b = Store('ben', db);
+    final room = Room.direct(a.uid, b.uid), ref = a.message(room.id);
+    await a.send(room, ref, 'A message');
+    final parent = (await a.chat(room.id).get()).data()!;
+    expect(parent['lastId'], ref.id);
+    expect(parent['lastMessage'], (await ref.get()).data()!['text']);
+    expect(Room(room.id, parent).unread(b.uid), 1);
+    await a.hide(room.id, ref.id);
+    expect(
+      Room(room.id, parent).preview((await a.pref(room.id).get()).data()!),
+      'Message hidden',
+    );
+    await a.clear(room);
+    expect((await b.pref(room.id).get()).exists, isFalse);
+    expect((await ref.get()).data()!['text'], 'A message');
+    expect((await b.chat(room.id).get()).exists, isTrue);
+  });
+  test('edits and tombstones cannot replace a newer preview', () async {
+    final db = FakeFirebaseFirestore(), a = Store('amy', db);
+    final room = Room.direct('amy', 'ben'),
+        first = a.message(room.id),
+        second = a.message(room.id);
+    await a.send(room, first, 'First');
+    await a.send(room, second, 'Last', reply: await first.get());
+    await a.edit(first, 'Edited');
+    expect((await a.chat(room.id).get()).data()?['lastMessage'], 'Last');
+    await a.edit(second, null);
+    expect(
+      (await a.chat(room.id).get()).data()?['lastMessage'],
+      'Message deleted',
+    );
+    expect((await second.get()).data()!.containsKey('replyTo'), isFalse);
+  });
+  testWidgets('invalid account input stays local and switches between forms', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(theme: design(false), home: const LoginScreen()),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Sign in'));
+    await tester.pumpAndSettle();
+    expect(find.text('Check your email and password.'), findsOneWidget);
+    await tester.tap(find.text('New to ChatX? Create an account'));
+    await tester.pumpAndSettle();
+    expect(find.text('Create your account'), findsOneWidget);
+    expect(find.text('Use at least 8 characters.'), findsOneWidget);
+  });
+  testWidgets('deleted messages hide body and quote in all themes', (
+    tester,
+  ) async {
+    for (final mode in [
+      design(false),
+      design(true),
+      design(true, black: true),
+    ]) {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: mode,
+          home: const Scaffold(
+            body: Bubble(
+              {'isDeleted': true, 'text': 'secret', 'replyTo': 'private'},
+              mine: true,
+              color: Colors.indigo,
+              time: '10:10',
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Message deleted'), findsOneWidget);
+      expect(find.text('private'), findsNothing);
+      expect(find.text('secret'), findsNothing);
+    }
+  });
+  testWidgets('lock covers previous route on startup', (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: design(false),
+        home: const SessionLock(
+          enabled: true,
+          child: Scaffold(body: Text('private history')),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Unlock ChatX'), findsOneWidget);
+    expect(find.text('private history'), findsNothing);
   });
 }

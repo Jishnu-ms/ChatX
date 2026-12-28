@@ -25,17 +25,33 @@ android {
         applicationId = "com.example.chat_app"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
-        minSdk = flutter.minSdkVersion
+        minSdk = maxOf(24, flutter.minSdkVersion)
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
     }
 
+    // The distribution key must be supplied by the owner, never a debug key.
+    val releaseStore = System.getenv("CHATX_KEYSTORE")
+    if (releaseStore != null) {
+        signingConfigs.create("distribution") {
+            storeFile = file(releaseStore)
+            storePassword = System.getenv("CHATX_STORE_PASSWORD")
+            keyAlias = System.getenv("CHATX_KEY_ALIAS")
+            keyPassword = System.getenv("CHATX_KEY_PASSWORD")
+        }
+    }
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            if (releaseStore != null) signingConfig = signingConfigs.getByName("distribution")
+        }
+    }
+}
+
+gradle.taskGraph.whenReady {
+    if (allTasks.any { it.path.startsWith(":app:") && it.name.contains("release", true) }) {
+        listOf("CHATX_KEYSTORE","CHATX_STORE_PASSWORD","CHATX_KEY_ALIAS","CHATX_KEY_PASSWORD").forEach {
+            require(!System.getenv(it).isNullOrBlank()) { "Missing signing variable $it" }
         }
     }
 }
